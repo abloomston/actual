@@ -318,9 +318,9 @@ function upstreamFailure(e) {
 }
 
 function serverDown(e, res) {
-  if (e instanceof TooManyRedirectsError) {
-    // An expected upstream failure with a message that already says everything:
-    // log one line instead of a stack trace that points at our own fetch loop.
+  if (e instanceof SimpleFinUpstreamError) {
+    // An expected upstream failure whose message already says everything: log
+    // one line instead of a stack trace pointing at our own fetch loop.
     console.log(e.message);
   } else {
     console.log(e);
@@ -423,37 +423,133 @@ function normalizeDate(date) {
   return (date.valueOf() - date.getTimezoneOffset() * 60 * 1000) / 1000;
 }
 
-// Hops allowed before a bridge is declared to be looping, and how many times a
-// looping request is retried before the failure is reported. A loop is almost
-// always the bridge (or the reverse proxy in front of it) flapping rather than
-// anything the user can fix, so it is treated as a retryable upstream failure.
+// Hops allowed before a bridge is declared to be looping, and the error type
+// the app turns into its own message. A loop is almost always the bridge (or
+// the reverse proxy in front of it) flapping rather than anything the user can
+// fix, so it counts as a retryable upstream failure.
 const MAX_REDIRECTS = 5;
-const REDIRECT_RETRY_ATTEMPTS = 3;
-const REDIRECT_RETRY_BASE_DELAY_MS = 250;
-const REDIRECT_RETRY_MAX_DELAY_MS = 1000;
 const TOO_MANY_REDIRECTS = 'TOO_MANY_REDIRECTS';
 
-class TooManyRedirectsError extends Error {
+// Upstream failures are retried with jittered exponential backoff: a redirect
+// loop, a timeout, a rate limit or anything 5xx - which includes the
+// Cloudflare-only statuses (520-527) that the CDN in front of the hosted bridge
+// serves as an HTML error page whenever a bank connection behind it stalls.
+const RETRY_ATTEMPTS = 3;
+const RETRY_BASE_DELAY_MS = 250;
+const RETRY_MAX_DELAY_MS = 4000;
+// The app waits 60s for a single-account sync (5 min for a batch), so one
+// bridge call must not spend the whole window retrying.
+const RETRY_BUDGET_MS = 45000;
+// A bridge asking for a longer pause than this is not worth waiting out.
+const RETRY_MAX_AFTER_MS = 15000;
+const BODY_SNIPPET_LIMIT = 200;
+const REQUEST_DESCRIPTION = 'accounts request';
+
+// Raised instead of a JSON.parse SyntaxError when the bridge answers with
+// something Actual cannot use: a Cloudflare error page, an empty 200, a JSON
+// payload of the wrong shape, or a connection that never completed. `retryable`
+// decides whether withUpstreamRetry tries again.
+class SimpleFinUpstreamError extends Error {
+  constructor(message, { status, retryable, retryAfterMs = null }) {
+    super(message);
+    this.name = 'SimpleFinUpstreamError';
+    this.status = status;
+    this.retryable = retryable;
+    this.retryAfterMs = retryAfterMs;
+  }
+}
+
+// A bridge that answers every hop with another redirect. It is an upstream
+// failure like any other, except that the payload can name the looping host.
+class TooManyRedirectsError extends SimpleFinUpstreamError {
   constructor(host, maxRedirects, lastLocation) {
     super(
       `SimpleFIN bridge at ${host} redirected ${maxRedirects} times without answering (last redirect to ${lastLocation})`,
+      { status: 0, retryable: true },
     );
     this.name = 'TooManyRedirectsError';
     this.host = host;
   }
 }
 
+function isRetryableStatus(status) {
+  return status === 408 || status === 429 || status >= 500;
+}
+
 function sleep(ms) {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
 
-function redirectRetryDelayMs(attempt) {
+function truncate(value, limit) {
+  return value.length > limit ? `${value.slice(0, limit)}...` : value;
+}
+
+function isPlainObject(value) {
+  return value != null && typeof value === 'object' && !Array.isArray(value);
+}
+
+// A description of the body fit for one log line: whitespace collapsed and
+// clipped, so a whole HTML error page never lands in the server logs.
+function describeBody(text, contentType) {
+  const snippet = (text ?? '').replace(/\s+/g, ' ').trim();
+  const parts = [];
+  if (contentType) {
+    parts.push(`content-type ${contentType}`);
+  }
+  parts.push(
+    snippet === ''
+      ? 'empty body'
+      : `body ${truncate(snippet, BODY_SNIPPET_LIMIT)}`,
+  );
+  return parts.join(', ');
+}
+
+function isJsonContentType(contentType) {
+  const type = (contentType ?? '').split(';')[0].trim().toLowerCase();
+  // Self-hosted bridges sometimes omit the header; treat unknown as JSON and
+  // let the parse attempt decide.
+  if (type === '') {
+    return true;
+  }
+  return (
+    type === 'application/json' ||
+    type.endsWith('/json') ||
+    type.endsWith('+json')
+  );
+}
+
+function parseRetryAfterMs(response) {
+  const header = response.headers.get('retry-after');
+  if (!header) {
+    return null;
+  }
+
+  const seconds = Number(header);
+  const delay = Number.isFinite(seconds)
+    ? seconds * 1000
+    : Date.parse(header) - Date.now();
+  if (!Number.isFinite(delay) || delay <= 0) {
+    return null;
+  }
+  return Math.min(delay, RETRY_MAX_AFTER_MS);
+}
+
+function retryDelayMs(error, attempt) {
+  if (error.retryAfterMs != null) {
+    return error.retryAfterMs;
+  }
+
   const backoff = Math.min(
-    REDIRECT_RETRY_BASE_DELAY_MS * 2 ** (attempt - 2),
-    REDIRECT_RETRY_MAX_DELAY_MS,
+    RETRY_BASE_DELAY_MS * 2 ** (attempt - 2),
+    RETRY_MAX_DELAY_MS,
   );
   // Jittered so syncs running against the same bridge don't retry in lockstep.
   return Math.round(backoff / 2 + Math.random() * (backoff / 2));
+}
+
+function errorDetail(error) {
+  const cause = error?.cause?.message;
+  return cause ? `${error.message}: ${cause}` : String(error?.message ?? error);
 }
 
 // One GET against the bridge, following redirects by hand so every hop is
@@ -475,11 +571,21 @@ async function fetchFollowingRedirects(startUrl, sfin) {
   for (let hop = 0; ; hop++) {
     await assertUrlAllowed(currentUrl, { allowPrivateNetwork: true });
 
-    const response = await fetch(currentUrl, {
-      method: 'GET',
-      headers,
-      redirect: 'manual',
-    });
+    let response;
+    try {
+      response = await fetch(currentUrl, {
+        method: 'GET',
+        headers,
+        redirect: 'manual',
+      });
+    } catch (error) {
+      // A connection that never completed says nothing about the credentials,
+      // and it is the classic transient failure, so it is worth another try.
+      throw new SimpleFinUpstreamError(
+        `SimpleFIN ${REQUEST_DESCRIPTION} could not reach the bridge (${errorDetail(error)})`,
+        { status: 0, retryable: true },
+      );
+    }
 
     const location = response.headers.get('location');
     if (response.status < 300 || response.status >= 400 || !location) {
@@ -502,34 +608,86 @@ async function fetchFollowingRedirects(startUrl, sfin) {
   }
 }
 
-// Runs one bridge request, retrying a redirect loop with jittered exponential
-// backoff. Bounded both by REDIRECT_RETRY_ATTEMPTS and, since every attempt is
-// itself capped at MAX_REDIRECTS hops, keeps a looping bridge from stalling a
-// sync past the timeout the app waits for.
-async function requestAccounts(startUrl, sfin) {
+// Runs one bridge call, retrying transient upstream failures with jittered
+// exponential backoff. Bounded by RETRY_ATTEMPTS and by a time budget - and,
+// since a single attempt is itself capped at MAX_REDIRECTS hops, so that a
+// flapping bridge cannot push a sync past the timeout the app waits for.
+async function withUpstreamRetry(request) {
+  const startedAt = Date.now();
+
   for (let attempt = 1; ; attempt++) {
     try {
-      return await fetchFollowingRedirects(startUrl, sfin);
+      return await request();
     } catch (error) {
-      if (!(error instanceof TooManyRedirectsError)) {
+      if (!(error instanceof SimpleFinUpstreamError) || !error.retryable) {
         throw error;
       }
 
       const nextAttempt = attempt + 1;
-      if (nextAttempt > REDIRECT_RETRY_ATTEMPTS) {
+      const delay = retryDelayMs(error, nextAttempt);
+      if (nextAttempt > RETRY_ATTEMPTS) {
         console.log(
           `Giving up on SimpleFIN after ${attempt} attempts: ${error.message}`,
         );
         throw error;
       }
+      if (Date.now() - startedAt + delay > RETRY_BUDGET_MS) {
+        console.log(
+          `Giving up on SimpleFIN after ${attempt} attempts (retry budget exhausted): ${error.message}`,
+        );
+        throw error;
+      }
 
-      const delay = redirectRetryDelayMs(nextAttempt);
       console.log(
-        `Retrying SimpleFIN request in ${delay}ms (attempt ${nextAttempt}/${REDIRECT_RETRY_ATTEMPTS}): ${error.message}`,
+        `Retrying SimpleFIN request in ${delay}ms (attempt ${nextAttempt}/${RETRY_ATTEMPTS}): ${error.message}`,
       );
       await sleep(delay);
     }
   }
+}
+
+// Read the bridge response as JSON, classifying anything unusable as a
+// SimpleFinUpstreamError rather than letting JSON.parse throw a SyntaxError.
+async function parseAccountsResponse(response) {
+  const contentType = response.headers.get('content-type') ?? '';
+  const text = await response.text();
+
+  let parsed;
+  let isJson = false;
+  if (response.ok && isJsonContentType(contentType)) {
+    try {
+      parsed = JSON.parse(text);
+      isJson = true;
+    } catch {
+      // Reported through the shared classification below.
+    }
+
+    if (isJson && isPlainObject(parsed)) {
+      return {
+        ...parsed,
+        sferrors: Array.isArray(parsed.errors) ? parsed.errors : [],
+        hasError: false,
+        errors: {},
+      };
+    }
+  }
+
+  const reason = !response.ok
+    ? `failed with HTTP ${response.status}`
+    : isJson
+      ? 'returned an unexpected JSON response'
+      : 'returned a non-JSON response';
+
+  throw new SimpleFinUpstreamError(
+    `SimpleFIN ${REQUEST_DESCRIPTION} ${reason} (${describeBody(text, contentType)})`,
+    {
+      status: response.status,
+      // A 2xx body Actual cannot use is treated as a glitch; an HTTP error is
+      // only retried when its status says the upstream is temporarily broken.
+      retryable: response.ok || isRetryableStatus(response.status),
+      retryAfterMs: parseRetryAfterMs(response),
+    },
+  );
 }
 
 async function getAccounts(
@@ -563,21 +721,15 @@ async function getAccounts(
   const url = new URL(`${sfin.baseUrl}/accounts`);
   url.search = params.toString();
 
-  const response = await requestAccounts(url.toString(), sfin);
+  return await withUpstreamRetry(async () => {
+    const response = await fetchFollowingRedirects(url.toString(), sfin);
 
-  if (response.status === 403) {
-    throw new Error('Forbidden');
-  }
+    if (response.status === 403) {
+      // Thrown as a plain Error: a rejected credential is not worth retrying,
+      // and callers look for this message to report an invalid token.
+      throw new Error('Forbidden');
+    }
 
-  const text = await response.text();
-  try {
-    const results = JSON.parse(text);
-    results.sferrors = results.errors;
-    results.hasError = false;
-    results.errors = {};
-    return results;
-  } catch (e) {
-    console.log(`Error parsing JSON response: ${text}`);
-    throw e;
-  }
+    return await parseAccountsResponse(response);
+  });
 }
