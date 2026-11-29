@@ -1,10 +1,10 @@
 import * as fs from 'fs/promises';
 import * as path from 'path';
 
+import { getCategorizationCategories } from '@actual-app/core/server/categorization/categories';
 import type { RuleEntity } from '@actual-app/core/types/models';
+import type { GlobalPrefs } from '@actual-app/core/types/prefs';
 import { vi } from 'vitest';
-
-import { getCategorizationCategories } from './categorization-categories';
 
 import * as api from './index';
 
@@ -1321,5 +1321,67 @@ describe('API preferences: setPreference', () => {
     expect(preferences[`csv-mappings-${budgetName}`]).toBe(
       'col1:name,col2:amount',
     );
+  });
+});
+
+describe('Server-side LLM categorization', () => {
+  const originalApiKey = process.env.ACTUAL__OPENROUTER_API_KEY;
+  const pluginIds = () => api.getCategorizationPlugins().map(p => p.id);
+
+  async function saveGlobalPrefs(prefs: GlobalPrefs) {
+    const internal = api.internal;
+    if (!internal) {
+      throw new Error('Expected the API to be initialized');
+    }
+    await internal.send('save-global-prefs', prefs);
+  }
+
+  afterEach(async () => {
+    if (originalApiKey === undefined) {
+      delete process.env.ACTUAL__OPENROUTER_API_KEY;
+    } else {
+      process.env.ACTUAL__OPENROUTER_API_KEY = originalApiKey;
+    }
+  });
+
+  // The plugin stack is built by loot-core while the budget loads, so a host
+  // as thin as this API gets the same categorization the MCP tools use.
+  test('registers the default plugin when a budget loads with a key', async () => {
+    process.env.ACTUAL__OPENROUTER_API_KEY = 'sk-or-not-a-real-key';
+
+    await api.loadBudget(budgetName);
+
+    expect(pluginIds()).toEqual(['actual-default-embedding-llm-judge']);
+    expect(api.getCategorizationPlugins()[0].enabled).toBe(true);
+  });
+
+  test('registers nothing without a key', async () => {
+    delete process.env.ACTUAL__OPENROUTER_API_KEY;
+
+    await api.loadBudget(budgetName);
+
+    expect(pluginIds()).toEqual([]);
+  });
+
+  test('rebuilds the registration when the server settings change', async () => {
+    process.env.ACTUAL__OPENROUTER_API_KEY = 'sk-or-not-a-real-key';
+    await api.loadBudget(budgetName);
+    expect(pluginIds()).toHaveLength(1);
+
+    await saveGlobalPrefs({ llmCategorizationEnabled: false });
+    expect(pluginIds()).toEqual([]);
+
+    await saveGlobalPrefs({ llmCategorizationEnabled: true });
+    expect(pluginIds()).toEqual(['actual-default-embedding-llm-judge']);
+  });
+
+  test('unregisters when the budget closes', async () => {
+    process.env.ACTUAL__OPENROUTER_API_KEY = 'sk-or-not-a-real-key';
+    await api.loadBudget(budgetName);
+    expect(pluginIds()).toHaveLength(1);
+
+    await api.shutdown();
+
+    expect(pluginIds()).toEqual([]);
   });
 });

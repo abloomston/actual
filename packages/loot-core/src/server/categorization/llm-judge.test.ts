@@ -2,10 +2,11 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import type { CategorizationTransaction } from '@actual-app/core/server/transactions/categorization-plugins';
 import { OpenRouter } from '@openrouter/sdk';
 import type { ChatResult } from '@openrouter/sdk/models';
 import { describe, expect, it, vi } from 'vitest';
+
+import type { CategorizationTransaction } from '#server/transactions/categorization-plugins';
 
 import {
   createLlmJudgePlugin,

@@ -1,7 +1,7 @@
 import type {
   CategorizationPluginResult,
   CategorizationTransaction,
-} from '@actual-app/core/server/transactions/categorization-plugins';
+} from '#server/transactions/categorization-plugins';
 
 import type { EmbeddingCategorizationPlugin } from './embedding';
 import type { LlmJudgePlugin, LlmJudgeReference } from './llm-judge';

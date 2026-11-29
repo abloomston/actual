@@ -1,6 +1,7 @@
 import * as asyncStorage from '#platform/server/asyncStorage';
 import * as fs from '#platform/server/fs';
 import { createApp } from '#server/app';
+import { ensureLlmCategorizationPlugin } from '#server/categorization/provider';
 import * as db from '#server/db';
 import { PostError } from '#server/errors';
 import { resetFormulaPreferencesCache } from '#server/formulas/bootstrap';
@@ -154,7 +155,77 @@ async function saveGlobalPrefs(prefs: GlobalPrefs) {
   if (prefs.abbreviateAmounts !== undefined) {
     await asyncStorage.setItem('abbreviate-amounts', prefs.abbreviateAmounts);
   }
+  if (await saveLlmCategorizationPrefs(prefs)) {
+    // Rebuild the plugin stack so a settings change takes effect without
+    // restarting the server. The provider logs and swallows any failure.
+    await ensureLlmCategorizationPlugin();
+  }
   return 'ok';
+}
+
+/**
+ * Persist the LLM categorization settings. These are global (server-side)
+ * preferences rather than synced ones: they configure the process that runs
+ * the models, and the API key never leaves the server environment.
+ *
+ * Returns whether any of them changed.
+ */
+async function saveLlmCategorizationPrefs(
+  prefs: GlobalPrefs,
+): Promise<boolean> {
+  let changed = false;
+
+  if (prefs.llmCategorizationEnabled !== undefined) {
+    await asyncStorage.setItem(
+      'llm-categorization-enabled',
+      prefs.llmCategorizationEnabled,
+    );
+    changed = true;
+  }
+  if (prefs.llmCategorizeOnIngest !== undefined) {
+    await asyncStorage.setItem(
+      'llm-categorize-on-ingest',
+      prefs.llmCategorizeOnIngest,
+    );
+    changed = true;
+  }
+  if (prefs.llmCategorizationModel !== undefined) {
+    await asyncStorage.setItem(
+      'llm-categorization-model',
+      prefs.llmCategorizationModel,
+    );
+    changed = true;
+  }
+  if (prefs.llmCategorizationEmbeddingModel !== undefined) {
+    await asyncStorage.setItem(
+      'llm-categorization-embedding-model',
+      prefs.llmCategorizationEmbeddingModel,
+    );
+    changed = true;
+  }
+  if (prefs.llmCategorizationTemperature !== undefined) {
+    await asyncStorage.setItem(
+      'llm-categorization-temperature',
+      prefs.llmCategorizationTemperature,
+    );
+    changed = true;
+  }
+  if (prefs.llmCategorizationMaxTokens !== undefined) {
+    await asyncStorage.setItem(
+      'llm-categorization-max-tokens',
+      prefs.llmCategorizationMaxTokens,
+    );
+    changed = true;
+  }
+  if (prefs.llmCategorizationMinConfidence !== undefined) {
+    await asyncStorage.setItem(
+      'llm-categorization-min-confidence',
+      prefs.llmCategorizationMinConfidence,
+    );
+    changed = true;
+  }
+
+  return changed;
 }
 
 async function loadGlobalPrefs(): Promise<GlobalPrefs> {
@@ -179,6 +250,13 @@ async function loadGlobalPrefs(): Promise<GlobalPrefs> {
     showNewsFeed,
     'abbreviate-amounts': abbreviateAmounts,
     'abbreviate-sidebar-balances': legacyAbbreviateSidebarBalances,
+    'llm-categorization-enabled': llmCategorizationEnabled,
+    'llm-categorize-on-ingest': llmCategorizeOnIngest,
+    'llm-categorization-model': llmCategorizationModel,
+    'llm-categorization-embedding-model': llmCategorizationEmbeddingModel,
+    'llm-categorization-temperature': llmCategorizationTemperature,
+    'llm-categorization-max-tokens': llmCategorizationMaxTokens,
+    'llm-categorization-min-confidence': llmCategorizationMinConfidence,
   } = await asyncStorage.multiGet([
     'floating-sidebar',
     'category-expanded-state',
@@ -199,6 +277,13 @@ async function loadGlobalPrefs(): Promise<GlobalPrefs> {
     'showNewsFeed',
     'abbreviate-amounts',
     'abbreviate-sidebar-balances',
+    'llm-categorization-enabled',
+    'llm-categorize-on-ingest',
+    'llm-categorization-model',
+    'llm-categorization-embedding-model',
+    'llm-categorization-temperature',
+    'llm-categorization-max-tokens',
+    'llm-categorization-min-confidence',
   ] as const);
   return {
     floatingSidebar: floatingSidebar === 'true',
@@ -236,6 +321,15 @@ async function loadGlobalPrefs(): Promise<GlobalPrefs> {
     abbreviateAmounts:
       abbreviateAmounts ??
       (legacyAbbreviateSidebarBalances === false ? [] : ['accounts']),
+    // Left undefined when unset: the server resolves the default (enabled when
+    // it has an OpenRouter key) so the UI can tell "unset" from "off".
+    llmCategorizationEnabled,
+    llmCategorizeOnIngest,
+    llmCategorizationModel,
+    llmCategorizationEmbeddingModel,
+    llmCategorizationTemperature,
+    llmCategorizationMaxTokens,
+    llmCategorizationMinConfidence,
   };
 }
 

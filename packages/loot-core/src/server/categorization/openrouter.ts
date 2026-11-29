@@ -1,7 +1,3 @@
-import type {
-  CategorizationPlugin,
-  CategorizationTransaction,
-} from '@actual-app/core/server/transactions/categorization-plugins';
 import { OpenRouter } from '@openrouter/sdk';
 import type {
   ChatRequest,
@@ -15,6 +11,11 @@ import type {
   SendChatCompletionRequestRequest,
   SendChatCompletionRequestResponse,
 } from '@openrouter/sdk/models/operations';
+
+import type {
+  CategorizationPlugin,
+  CategorizationTransaction,
+} from '#server/transactions/categorization-plugins';
 
 import { createOpenRouterLogger } from './openrouter-log';
 import type { OpenRouterLogFields, OpenRouterLogger } from './openrouter-log';

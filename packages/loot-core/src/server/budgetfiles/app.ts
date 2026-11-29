@@ -9,6 +9,10 @@ import * as fs from '#platform/server/fs';
 import { logger } from '#platform/server/log';
 import { createApp } from '#server/app';
 import * as budget from '#server/budget/base';
+import {
+  ensureLlmCategorizationPlugin,
+  unregisterLlmCategorizationPlugin,
+} from '#server/categorization/provider';
 import * as cloudStorage from '#server/cloud-storage';
 import * as db from '#server/db';
 import * as mappings from '#server/db/mappings';
@@ -266,6 +270,10 @@ async function closeBudget() {
 
   clearFullSyncTimeout();
   await mainApp.stopServices();
+
+  // The plugin stack is bound to the budget it was built for - its embedding
+  // index and category list - so it goes away with the budget.
+  unregisterLlmCategorizationPlugin();
 
   db.closeDatabase();
 
@@ -678,6 +686,10 @@ async function _loadBudget(id: Budget['id']): Promise<{
     // we're in a test - disable the sync
     setSyncingMode('disabled');
   }
+
+  // Build the LLM categorization stack for this budget. The provider logs any
+  // failure itself: a budget has to open even when categorization cannot run.
+  await ensureLlmCategorizationPlugin();
 
   app.events.emit('load-budget', { id });
 

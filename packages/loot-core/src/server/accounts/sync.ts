@@ -5,6 +5,7 @@ import { v4 as uuidv4 } from 'uuid';
 import * as asyncStorage from '#platform/server/asyncStorage';
 import { logger } from '#platform/server/log';
 import { aqlQuery } from '#server/aql';
+import { autoCategorizeIngestedTransactions } from '#server/categorization/on-ingest';
 import * as db from '#server/db';
 import { TRANSACTION_SORT_INCREMENT } from '#server/db/sort';
 import { TransactionError } from '#server/errors';
@@ -777,6 +778,10 @@ export async function reconcileTransactions(
   if (!isPreview) {
     await createNewPayees(payeesToCreate, [...added, ...updated]);
     await batchUpdateTransactions({ added, updated });
+    // Anything the bank or file just gave us is now committed, so fill in the
+    // categories rules did not assign. This is a second write on purpose: it
+    // cannot affect the ingest if the model call fails.
+    await autoCategorizeIngestedTransactions(added.map(trans => trans.id));
   }
 
   logger.log('Debug data for the operations:', {
@@ -1067,6 +1072,11 @@ export async function addTransactions(
       deletedIds: [],
     });
   }
+
+  // Same as in `reconcileTransactions`: categorize what was just inserted,
+  // after it was inserted, and never let a model failure reach the import.
+  await autoCategorizeIngestedTransactions(added.map(trans => trans.id));
+
   return newTransactions;
 }
 
