@@ -1,25 +1,28 @@
-import { createHash } from 'node:crypto';
-import { join } from 'node:path';
-
-import { LocalIndex } from 'vectra';
 import type { MetadataFilter } from 'vectra';
 
 import type { CategorizationTransaction } from '#server/transactions/categorization-plugins';
 
-import { OPENROUTER_ZDR_PROVIDER_PREFERENCES } from './openrouter';
+import {
+  deserializeTransaction,
+  getTransactionEmbeddingContentHash,
+  serializeTransactionForEmbedding,
+} from './embedding-serialize';
+import { OPENROUTER_ZDR_PROVIDER_PREFERENCES } from './openrouter-protocol';
 import type {
   OpenRouterEmbeddingRequest,
   OpenRouterEmbeddingResponse,
   OpenRouterEmbeddingTransport,
   OpenRouterPlugin,
-} from './openrouter';
+} from './openrouter-protocol';
+
+export {
+  deserializeTransaction,
+  getTransactionEmbeddingContentHash,
+  serializeTransactionForEmbedding,
+};
 
 export const DEFAULT_OPENROUTER_EMBEDDING_MODEL =
   'openai/text-embedding-3-small';
-export const DEFAULT_EMBEDDING_INDEX_PATH = join(
-  process.cwd(),
-  '.actual-categorization-embeddings',
-);
 // Increment when the embedding provider/model changes so old vector spaces
 // cannot be compared with the current vectors.
 export const EMBEDDING_VERSION = 2;
@@ -45,6 +48,15 @@ export type EmbeddingVectorStoreResult = {
   score: number;
 };
 
+/**
+ * Where the embedded history of a budget lives.
+ *
+ * Which store that is depends on the host: a server that runs loot-core indexes
+ * transactions into files next to the budget (see `vector-store-vectra.ts`), a
+ * browser asks the Actual server it syncs with to hold them
+ * (`vector-store.server.ts`). The engine only needs these four operations, so the
+ * retrieval below never has to know which host it is running on.
+ */
 export type EmbeddingVectorStore = {
   ensure(): Promise<void>;
   upsert(item: EmbeddingVectorStoreItem): Promise<void>;
@@ -54,6 +66,27 @@ export type EmbeddingVectorStore = {
     topK: number,
     filter?: MetadataFilter,
   ): Promise<EmbeddingVectorStoreResult[]>;
+  /**
+   * One vector against many filters at once.
+   *
+   * Optional, and used whenever it exists: retrieval asks for the neighbourhood of
+   * the same vector once per category, which is a single scan of the history for a
+   * store that keeps it in memory and one request per category for a store that
+   * does not.
+   */
+  queryBatch?(
+    vector: number[],
+    topK: number,
+    filters: readonly (MetadataFilter | undefined)[],
+  ): Promise<EmbeddingVectorStoreResult[][]>;
+  /**
+   * How many embedded transactions the store holds.
+   *
+   * Optional: a host that runs the stack for a budget it did not embed — a browser
+   * asking its server — uses it to tell a budget that has never been embedded from
+   * one whose index is simply up to date.
+   */
+  stats?(): Promise<{ count: number }>;
 };
 
 export type CategorizationCategory = {
@@ -90,132 +123,14 @@ export type EmbeddingCategorizationPluginOptions = {
   budgetKey?: string;
   embeddingModel?: string;
   embeddingTransport?: OpenRouterEmbeddingTransport;
-  indexPath?: string;
-  vectorStore?: EmbeddingVectorStore;
+  /**
+   * Where the vectors live. Required, because which store is correct is a
+   * property of the host rather than of the engine: an index on disk belongs to a
+   * server that runs loot-core, an index on a remote machine belongs to a browser
+   * that asked one.
+   */
+  vectorStore: EmbeddingVectorStore;
 };
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function removeCategories(value: unknown): unknown {
-  if (Array.isArray(value)) {
-    return value.map(removeCategories);
-  }
-  if (!isRecord(value)) {
-    return value;
-  }
-
-  return Object.fromEntries(
-    Object.keys(value)
-      .filter(key => key !== 'category')
-      .sort()
-      .map(key => [key, removeCategories(value[key])]),
-  );
-}
-
-/**
- * Serializes every transaction field except category into a deterministic
- * representation suitable for embedding and content-hash comparison.
- */
-export function serializeTransactionForEmbedding(
-  transaction: CategorizationTransaction,
-): string {
-  return JSON.stringify(removeCategories(transaction));
-}
-
-export function getTransactionEmbeddingContentHash(
-  transaction: CategorizationTransaction,
-): string {
-  return createHash('sha256')
-    .update(serializeTransactionForEmbedding(transaction))
-    .digest('hex');
-}
-
-function isCategorizationTransaction(
-  value: unknown,
-): value is CategorizationTransaction {
-  return (
-    isRecord(value) &&
-    typeof value.id === 'string' &&
-    typeof value.account === 'string' &&
-    typeof value.date === 'string' &&
-    typeof value.amount === 'number'
-  );
-}
-
-function deserializeTransaction(
-  value: string,
-): CategorizationTransaction | null {
-  try {
-    const parsed: unknown = JSON.parse(value);
-    return isCategorizationTransaction(parsed) ? parsed : null;
-  } catch {
-    return null;
-  }
-}
-
-/**
- * Creates a persistent vector store backed by the file-based Vectra package.
- * Full transaction JSON is stored as non-indexed metadata; filterable fields
- * remain in the index itself.
- */
-export function createVectraEmbeddingVectorStore(
-  folderPath: string,
-): EmbeddingVectorStore {
-  const index = new LocalIndex<EmbeddingMetadata>(folderPath);
-  let ensurePromise: Promise<void> | undefined;
-
-  async function ensure(): Promise<void> {
-    ensurePromise ??= (async () => {
-      if (!(await index.isIndexCreated())) {
-        await index.createIndex({
-          version: 1,
-          metadata_config: {
-            indexed: [
-              'budgetKey',
-              'category',
-              'contentHash',
-              'embeddingModel',
-              'embeddingVersion',
-              'transactionId',
-            ],
-          },
-        });
-      }
-    })();
-    await ensurePromise;
-  }
-
-  return {
-    ensure,
-    async upsert(item) {
-      await ensure();
-      await index.upsertItem(item);
-    },
-    async delete(id) {
-      await ensure();
-      await index.deleteItem(id);
-    },
-    async query(vector, topK, filter) {
-      await ensure();
-      const results = await index.queryItems<EmbeddingMetadata>(
-        vector,
-        '',
-        topK,
-        filter,
-      );
-      return results.map(result => ({
-        item: {
-          id: result.item.id,
-          vector: result.item.vector,
-          metadata: result.item.metadata,
-        },
-        score: result.score,
-      }));
-    },
-  };
-}
 
 function metadataForTransaction(
   transaction: CategorizationTransaction,
@@ -233,11 +148,27 @@ function metadataForTransaction(
   };
 }
 
+function filterForCategory(
+  budgetKey: string,
+  category: string,
+  embeddingModel: string,
+): MetadataFilter {
+  return {
+    $and: [
+      { budgetKey: { $eq: budgetKey } },
+      { category: { $eq: category } },
+      { embeddingModel: { $eq: embeddingModel } },
+      { embeddingVersion: { $eq: String(EMBEDDING_VERSION) } },
+    ],
+  };
+}
+
 /**
- * Adds persistent OpenRouter/Vectra embedding capabilities to an OpenRouter base
- * plugin. Like the base plugin, this layer deliberately declines to
- * categorize transactions; it only exposes embedding, indexing, and nearest
- * neighbor operations for the final classifier plugin.
+ * Adds embedding retrieval to an OpenRouter base plugin.
+ *
+ * Like the base plugin, this layer deliberately declines to categorize
+ * transactions; it only exposes embedding, indexing, and nearest neighbor
+ * operations for the final classifier plugin.
  */
 export function createEmbeddingPlugin(
   options: EmbeddingCategorizationPluginOptions,
@@ -247,11 +178,13 @@ export function createEmbeddingPlugin(
   const budgetKey = options.budgetKey ?? 'default';
   const sendEmbedding =
     options.embeddingTransport ?? options.base.sendEmbedding;
-  const vectorStore =
-    options.vectorStore ??
-    createVectraEmbeddingVectorStore(
-      options.indexPath ?? DEFAULT_EMBEDDING_INDEX_PATH,
+  const vectorStore = options.vectorStore;
+
+  if (!vectorStore) {
+    throw new Error(
+      'createEmbeddingPlugin needs a vector store: the engine does not choose where a host keeps its embeddings',
     );
+  }
 
   async function embedText(text: string): Promise<number[]> {
     const response: OpenRouterEmbeddingResponse = await sendEmbedding({
@@ -302,39 +235,42 @@ export function createEmbeddingPlugin(
     }
 
     const vector = await embedTransaction(transaction);
-    const matches = await Promise.all(
-      categories.map(async category => {
-        const results = await vectorStore.query(vector, perCategory + 1, {
-          $and: [
-            { budgetKey: { $eq: budgetKey } },
-            { category: { $eq: category.id } },
-            { embeddingModel: { $eq: embeddingModel } },
-            { embeddingVersion: { $eq: String(EMBEDDING_VERSION) } },
-          ],
-        });
-
-        const categoryMatches = results
-          .filter(result => result.item.id !== transaction.id)
-          .map(result => {
-            const matchedTransaction = deserializeTransaction(
-              result.item.metadata.transactionJson,
-            );
-            if (!matchedTransaction) {
-              return null;
-            }
-            return {
-              category: category.id,
-              id: result.item.id,
-              score: result.score,
-              transaction: matchedTransaction,
-            } satisfies EmbeddingMatch;
-          })
-          .filter((result): result is EmbeddingMatch => result !== null)
-          .slice(0, perCategory);
-
-        return [category.id, categoryMatches] as const;
-      }),
+    const filters = categories.map(category =>
+      filterForCategory(budgetKey, category.id, embeddingModel),
     );
+
+    // One scan when the store can answer many filters at once; the per-category
+    // loop is the fallback for a store that can only do one.
+    const resultsByCategory = vectorStore.queryBatch
+      ? await vectorStore.queryBatch(vector, perCategory + 1, filters)
+      : await Promise.all(
+          filters.map(filter =>
+            vectorStore.query(vector, perCategory + 1, filter),
+          ),
+        );
+
+    const matches = categories.map((category, index) => {
+      const categoryMatches = resultsByCategory[index]
+        .filter(result => result.item.id !== transaction.id)
+        .map(result => {
+          const matchedTransaction = deserializeTransaction(
+            result.item.metadata.transactionJson,
+          );
+          if (!matchedTransaction) {
+            return null;
+          }
+          return {
+            category: category.id,
+            id: result.item.id,
+            score: result.score,
+            transaction: matchedTransaction,
+          } satisfies EmbeddingMatch;
+        })
+        .filter((result): result is EmbeddingMatch => result !== null)
+        .slice(0, perCategory);
+
+      return [category.id, categoryMatches] as const;
+    });
 
     return new Map(matches);
   }

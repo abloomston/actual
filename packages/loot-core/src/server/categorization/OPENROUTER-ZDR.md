@@ -41,6 +41,25 @@ non-ZDR endpoint.
 Custom `transport` or `embeddingTransport` implementations that bypass the
 built-in SDK transports are responsible for honoring the preference themselves.
 
+### Where it is pinned
+
+Two kinds of host run the stack, and both pin ZDR — a browser cannot be trusted
+to choose the endpoint policy, so the server pins it again rather than relying on
+what arrived:
+
+| Host                                    | Requests                  | Pinned in                                                   |
+| --------------------------------------- | ------------------------- | ----------------------------------------------------------- |
+| Desktop server, Node API, MCP           | straight to OpenRouter    | `openrouter.ts` (the SDK transports)                        |
+| Web deployment (loot-core in a browser) | through the Actual server | `packages/sync-server/src/app-categorization/openrouter.ts` |
+
+In the web deployment the browser build of loot-core has no key and no disk, so
+its transports post the request to `POST /categorization/chat` and
+`POST /categorization/embeddings` (`server-relay.ts`). Those endpoints attach the
+key from the server environment and force `provider: { zdr: true }` and
+`stream: false` before forwarding, and they accept only the fields the
+categorization stack sends — it is a categorization endpoint, not a general
+OpenRouter proxy.
+
 ## API Key
 
 The Node API/MCP default plugin bootstrap reads the OpenRouter key from:
@@ -140,7 +159,7 @@ To select a model:
 const embeddings = createEmbeddingPlugin({
   base: openRouter,
   budgetKey: 'your-budget-id',
-  indexPath: '/path/to/index',
+  vectorStore: createVectraEmbeddingVectorStore('/path/to/index'),
   embeddingModel: 'openai/text-embedding-3-small',
 });
 ```

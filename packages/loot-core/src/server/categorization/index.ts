@@ -6,9 +6,8 @@ export {
 } from './embedding-llm-judge';
 export {
   createEmbeddingPlugin,
-  createVectraEmbeddingVectorStore,
-  DEFAULT_EMBEDDING_INDEX_PATH,
   DEFAULT_OPENROUTER_EMBEDDING_MODEL,
+  deserializeTransaction,
   EMBEDDING_VERSION,
   getTransactionEmbeddingContentHash,
   serializeTransactionForEmbedding,
@@ -33,7 +32,11 @@ export {
   type LlmJudgeResult,
 } from './llm-judge';
 export {
-  createOpenRouterPlugin,
+  createVectraEmbeddingVectorStore,
+  DEFAULT_EMBEDDING_INDEX_PATH,
+} from './vector-store-vectra';
+export {
+  createOpenRouterBasePlugin,
   OPENROUTER_ZDR_PROVIDER_PREFERENCES,
   type OpenRouterChatRequest,
   type OpenRouterChatResponse,
@@ -41,15 +44,16 @@ export {
   type OpenRouterEmbeddingRequest,
   type OpenRouterEmbeddingResponse,
   type OpenRouterEmbeddingTransport,
+  type OpenRouterBasePluginOptions,
   type OpenRouterPlugin,
   type OpenRouterZdrProviderPreferences,
-  type OpenRouterPluginOptions,
-} from './openrouter';
+} from './openrouter-protocol';
+export { createOpenRouterPlugin } from './openrouter';
+export type { OpenRouterPluginOptions } from './openrouter';
 export {
   createOpenRouterLogger,
   DEFAULT_OPENROUTER_LOG_FILE,
   DEFAULT_OPENROUTER_LOG_MAX_BYTES,
-  describeError,
   OPENROUTER_LOG_CONTENT_ENV_VAR,
   OPENROUTER_LOG_FILE_ENV_VAR,
   resolveOpenRouterLogFile,
@@ -61,3 +65,4 @@ export {
   type OpenRouterLogger,
   type OpenRouterLoggerOptions,
 } from './openrouter-log';
+export { describeError } from './describe-error';

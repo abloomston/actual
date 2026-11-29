@@ -1,9 +1,5 @@
 import { OpenRouter } from '@openrouter/sdk';
-import type {
-  ChatRequest,
-  ChatResult,
-  OpenRouterMetadata,
-} from '@openrouter/sdk/models';
+import type { ChatResult, OpenRouterMetadata } from '@openrouter/sdk/models';
 import type {
   CreateEmbeddingsRequest,
   CreateEmbeddingsResponse,
@@ -12,80 +8,42 @@ import type {
   SendChatCompletionRequestResponse,
 } from '@openrouter/sdk/models/operations';
 
-import type {
-  CategorizationPlugin,
-  CategorizationTransaction,
-} from '#server/transactions/categorization-plugins';
-
 import { createOpenRouterLogger } from './openrouter-log';
 import type { OpenRouterLogFields, OpenRouterLogger } from './openrouter-log';
+import {
+  createOpenRouterBasePlugin,
+  OPENROUTER_ZDR_PROVIDER_PREFERENCES,
+} from './openrouter-protocol';
+import type {
+  OpenRouterChatRequest,
+  OpenRouterChatResponse,
+  OpenRouterChatTransport,
+  OpenRouterEmbeddingRequest,
+  OpenRouterEmbeddingResponse,
+  OpenRouterEmbeddingTransport,
+  OpenRouterPlugin,
+  OpenRouterZdrProviderPreferences,
+} from './openrouter-protocol';
 
-export type OpenRouterZdrProviderPreferences = {
-  readonly zdr: true;
-};
-
-export const OPENROUTER_ZDR_PROVIDER_PREFERENCES = {
-  zdr: true,
-} satisfies OpenRouterZdrProviderPreferences;
-
-export type OpenRouterChatRequest = Pick<
-  ChatRequest,
-  | 'messages'
-  | 'maxTokens'
-  | 'model'
-  | 'promptCacheKey'
-  | 'promptCacheOptions'
-  | 'reasoning'
-  | 'responseFormat'
-  | 'temperature'
-> & {
-  model: string;
-  provider?: OpenRouterZdrProviderPreferences;
-};
-
-export type OpenRouterChatResponse = {
-  choices: Array<{
-    message: {
-      content?: string | null;
-      reasoning?: string | null;
-    };
-  }>;
-};
-
-export type OpenRouterChatTransport = (
-  request: OpenRouterChatRequest,
-) => Promise<OpenRouterChatResponse>;
-
-export type OpenRouterEmbeddingRequest = {
-  model: string;
-  input: string;
-  dimensions?: number;
-  provider?: OpenRouterZdrProviderPreferences;
-  user?: string;
-};
-
-export type OpenRouterEmbeddingResponse = {
-  data: Array<{
-    embedding: number[];
-    index?: number;
-  }>;
-  model?: string;
-};
-
-export type OpenRouterEmbeddingTransport = (
-  request: OpenRouterEmbeddingRequest,
-) => Promise<OpenRouterEmbeddingResponse>;
-
-export type OpenRouterPlugin = CategorizationPlugin & {
-  readonly openRouter: OpenRouter;
-  readonly sendChatCompletion: OpenRouterChatTransport;
-  readonly sendEmbedding: OpenRouterEmbeddingTransport;
-  /**
-   * Diagnostic logger for the OpenRouter calls made through this plugin. See
-   * `openrouter-log.ts` for the default destination and its environment
-   * overrides.
-   */
-  readonly log: OpenRouterLogger;
+/**
+ * The wire contract of an OpenRouter categorization request lives in
+ * `openrouter-protocol.ts`, not here.
+ *
+ * A host that cannot hold a key — the browser build, which asks its Actual server
+ * to make the call — has to describe the very same request without importing this
+ * file, and therefore without pulling `@openrouter/sdk` into its bundle. The
+ * contract is re-exported below so every existing importer of it keeps working.
+ */
+export { OPENROUTER_ZDR_PROVIDER_PREFERENCES };
+export type {
+  OpenRouterChatRequest,
+  OpenRouterChatResponse,
+  OpenRouterChatTransport,
+  OpenRouterEmbeddingRequest,
+  OpenRouterEmbeddingResponse,
+  OpenRouterEmbeddingTransport,
+  OpenRouterPlugin,
+  OpenRouterZdrProviderPreferences,
 };
 
 export type OpenRouterPluginOptions = {
@@ -458,19 +416,12 @@ export function createOpenRouterPlugin(
     apiKey.length === 0 ? 'warn' : 'info',
   );
 
-  return {
+  return createOpenRouterBasePlugin({
     id,
     enabled: options.enabled ?? true,
-    needsCategorizedTransactions: false,
     openRouter,
     log,
     sendChatCompletion,
     sendEmbedding,
-    async categorize(
-      _transaction: CategorizationTransaction,
-      _categorizedTransactions: readonly CategorizationTransaction[],
-    ) {
-      return null;
-    },
-  };
+  });
 }

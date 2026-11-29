@@ -11,6 +11,7 @@ import {
   createEmbeddingPlugin,
   createLlmJudgePlugin,
   createOpenRouterPlugin,
+  createVectraEmbeddingVectorStore,
   DEFAULT_NEAREST_TRANSACTIONS_PER_CATEGORY,
   OPENROUTER_LOG_FILE_ENV_VAR,
 } from './index';
@@ -74,7 +75,7 @@ describe('embedding LLM judge categorization plugin', () => {
     const embedding = createEmbeddingPlugin({
       base,
       budgetKey: 'budget-a',
-      indexPath,
+      vectorStore: createVectraEmbeddingVectorStore(indexPath),
     });
     const judge = createLlmJudgePlugin({ base, categories });
     const plugin = createEmbeddingLlmJudgePlugin({ embedding, judge });

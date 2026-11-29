@@ -168,12 +168,22 @@ function parseBoundedNumberPreference(
  */
 export function getOpenRouterApiKey(): string {
   // `process` is polyfilled (and empty) in the browser bundle, where the LLM
-  // stack is not available anyway.
+  // stack runs on the connected Actual server instead of here.
   if (typeof process === 'undefined' || process.env == null) {
     return '';
   }
   const value = process.env[OPENROUTER_API_KEY_ENV_VAR];
   return typeof value === 'string' ? value.trim() : '';
+}
+
+/** Whether this process has an OpenRouter key in its own environment. */
+export function hasOpenRouterApiKey(): boolean {
+  return getOpenRouterApiKey().length > 0;
+}
+
+/** The stored LLM categorization preferences, before any resolution. */
+export async function readLlmCategorizationPreferences(): Promise<LlmCategorizationPreferences> {
+  return (await asyncStorage.multiGet(LLM_CATEGORIZATION_PREF_KEYS)) ?? {};
 }
 
 /**
@@ -239,14 +249,32 @@ export function resolveLlmCategorizationSettings(
   return settings;
 }
 
-/** Load the LLM categorization settings from the server's global store. */
-export async function getLlmCategorizationSettings(): Promise<LlmCategorizationSettings> {
-  const preferences =
-    (await asyncStorage.multiGet(LLM_CATEGORIZATION_PREF_KEYS)) ?? {};
+/**
+ * The settings as resolved against a given API-key availability.
+ *
+ * A host that runs the stack in its own process passes
+ * {@link hasOpenRouterApiKey}; a browser passes what its connected server
+ * reports, which is the only thing that may cross the wire about the key.
+ */
+export async function getLlmCategorizationSettingsWith(
+  hasApiKey: boolean,
+): Promise<LlmCategorizationSettings> {
   return resolveLlmCategorizationSettings(
-    preferences,
-    getOpenRouterApiKey().length > 0,
+    await readLlmCategorizationPreferences(),
+    hasApiKey,
   );
+}
+
+/**
+ * Load the LLM categorization settings.
+ *
+ * This is the answer for a host that runs the stack in its own process — the
+ * desktop server and the Node API client, which read the key from the
+ * environment. A browser asks its connected server instead; see the platform
+ * entry point `provider.ts`.
+ */
+export async function getLlmCategorizationSettings(): Promise<LlmCategorizationSettings> {
+  return getLlmCategorizationSettingsWith(hasOpenRouterApiKey());
 }
 
 /**

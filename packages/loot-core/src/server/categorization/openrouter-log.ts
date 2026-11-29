@@ -1,6 +1,16 @@
 import { appendFileSync, mkdirSync, renameSync, statSync } from 'node:fs';
 import { dirname } from 'node:path';
 
+import {
+  describeError,
+  isRecord,
+  redactSecrets,
+  safeString,
+  truncate,
+} from './describe-error';
+
+export { describeError } from './describe-error';
+
 /**
  * Default destination for OpenRouter call diagnostics.
  *
@@ -31,7 +41,6 @@ export const OPENROUTER_LOG_CONTENT_ENV_VAR = 'ACTUAL__OPENROUTER_LOG_CONTENT';
 export const DEFAULT_OPENROUTER_LOG_MAX_BYTES = 2 * 1024 * 1024;
 
 const MAX_STRING_CHARS = 1024;
-const MAX_ERROR_CHARS = 4000;
 const MAX_PREVIEW_CHARS = 500;
 const MAX_ARRAY_ITEMS = 16;
 const MAX_OBJECT_KEYS = 32;
@@ -46,32 +55,6 @@ const DISABLED_FLAG_VALUES = new Set([
   'none',
   'off',
 ]);
-
-const REDACTION = '[redacted-secret]';
-
-const SECRET_RULES: {
-  pattern: RegExp;
-  replace: (match: string, ...groups: string[]) => string;
-}[] = [
-  // OpenRouter keys (`sk-or-v1-…`), Anthropic keys and generic `sk-…` tokens.
-  {
-    pattern: /\bsk-[A-Za-z0-9_\-.]{6,}/g,
-    replace: () => REDACTION,
-  },
-  // `Authorization: Bearer <token>` echoed inside an error body.
-  {
-    pattern: /\b(bearer|authorization|x-api-key)(\s*[:=]\s*)\S+/gi,
-    replace: (_match, prefix: string, separator: string) =>
-      `${prefix}${separator}${REDACTION}`,
-  },
-  // JSON-serialized credentials.
-  {
-    pattern:
-      /"(apiKey|api_key|authorization|password|token)"(\s*:\s*)"[^"]*"/gi,
-    replace: (_match, key: string, separator: string) =>
-      `"${key}"${separator}"${REDACTION}"`,
-  },
-];
 
 export type OpenRouterLogLevel = 'info' | 'warn' | 'error';
 
@@ -167,28 +150,6 @@ function readBooleanEnv(value: string | undefined, fallback: boolean): boolean {
   return !disabledFlag(value);
 }
 
-function truncate(value: string, maxChars: number): string {
-  return value.length <= maxChars
-    ? value
-    : `${value.slice(0, maxChars)}…[truncated ${value.length - maxChars} chars]`;
-}
-
-function redactSecrets(value: string): string {
-  let redacted = value;
-  for (const { pattern, replace } of SECRET_RULES) {
-    redacted = redacted.replace(pattern, replace);
-  }
-  return redacted;
-}
-
-function safeString(value: unknown): string {
-  try {
-    return typeof value === 'string' ? value : String(value);
-  } catch {
-    return '[unstringifiable value]';
-  }
-}
-
 /**
  * Readable form for a bounded payload preview: structured content becomes JSON
  * instead of `[object Object]`.
@@ -205,10 +166,6 @@ function stringifyValue(value: unknown): string {
     }
   }
   return safeString(value);
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 function sanitizeValue(value: unknown, depth: number): unknown {
@@ -274,48 +231,6 @@ function sanitizeFields(
     }
   }
   return result;
-}
-
-/**
- * Turns any thrown value into loggable fields, including the HTTP status and
- * response body the OpenRouter SDK attaches to its error classes — the parts
- * that explain a rejected request (missing ZDR endpoint, bad key, no credits).
- */
-export function describeError(error: unknown): OpenRouterLogFields {
-  if (!(error instanceof Error)) {
-    return {
-      name: 'UnknownError',
-      message: redactSecrets(truncate(safeString(error), MAX_ERROR_CHARS)),
-    };
-  }
-
-  const described: OpenRouterLogFields = {
-    name: error.name,
-    message: redactSecrets(truncate(error.message, MAX_ERROR_CHARS)),
-  };
-  const withStatus = error as Error & {
-    statusCode?: unknown;
-    status?: unknown;
-    body?: unknown;
-    contentType?: unknown;
-  };
-  const statusCode = withStatus.statusCode ?? withStatus.status;
-  if (typeof statusCode === 'number') {
-    described.statusCode = statusCode;
-  }
-  if (typeof withStatus.body === 'string' && withStatus.body !== '') {
-    described.responseBody = redactSecrets(
-      truncate(withStatus.body, MAX_ERROR_CHARS),
-    );
-  }
-  const cause = (error as Error & { cause?: unknown }).cause;
-  if (cause instanceof Error && cause !== error) {
-    described.cause = {
-      name: cause.name,
-      message: redactSecrets(truncate(cause.message, MAX_ERROR_CHARS)),
-    };
-  }
-  return described;
 }
 
 /**
