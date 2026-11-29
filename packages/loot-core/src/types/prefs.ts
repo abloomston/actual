@@ -148,6 +148,19 @@ export type GlobalPrefs = Partial<{
   lastSeenNewsDate: string; // YYYY-MM-DD of the newest news entry the user has seen on this device
   showNewsFeed: boolean; // Whether in-app notifications (bell, Notifications page, release toast) are shown.
   abbreviateAmounts: Array<'accounts' | 'budget'>;
+  /**
+   * LLM transaction categorization (OpenRouter embedding + judge). These are
+   * server-side settings: the plugin stack is built inside loot-core, and the
+   * API key is read from the server environment (`ACTUAL__OPENROUTER_API_KEY`)
+   * and never stored here.
+   */
+  llmCategorizationEnabled: boolean;
+  llmCategorizeOnIngest: boolean;
+  llmCategorizationModel: string;
+  llmCategorizationEmbeddingModel: string;
+  llmCategorizationTemperature: number | null;
+  llmCategorizationMaxTokens: number | null;
+  llmCategorizationMinConfidence: number | null;
 }>;
 
 // GlobalPrefsJson represents what's saved in the global-store.json file
@@ -182,6 +195,13 @@ export type GlobalPrefsJson = Partial<{
   'abbreviate-amounts'?: GlobalPrefs['abbreviateAmounts'];
   /** @deprecated Use abbreviate-amounts instead. */
   'abbreviate-sidebar-balances'?: boolean;
+  'llm-categorization-enabled'?: GlobalPrefs['llmCategorizationEnabled'];
+  'llm-categorize-on-ingest'?: GlobalPrefs['llmCategorizeOnIngest'];
+  'llm-categorization-model'?: GlobalPrefs['llmCategorizationModel'];
+  'llm-categorization-embedding-model'?: GlobalPrefs['llmCategorizationEmbeddingModel'];
+  'llm-categorization-temperature'?: GlobalPrefs['llmCategorizationTemperature'];
+  'llm-categorization-max-tokens'?: GlobalPrefs['llmCategorizationMaxTokens'];
+  'llm-categorization-min-confidence'?: GlobalPrefs['llmCategorizationMinConfidence'];
 }>;
 
 export type AuthMethods = 'password' | 'openid';

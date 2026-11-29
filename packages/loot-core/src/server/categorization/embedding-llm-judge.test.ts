@@ -2,8 +2,9 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import type { CategorizationTransaction } from '@actual-app/core/server/transactions/categorization-plugins';
 import { describe, expect, it, vi } from 'vitest';
+
+import type { CategorizationTransaction } from '#server/transactions/categorization-plugins';
 
 import {
   createEmbeddingLlmJudgePlugin,

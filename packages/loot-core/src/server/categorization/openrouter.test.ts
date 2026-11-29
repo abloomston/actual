@@ -3,7 +3,6 @@ import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import type { CategorizationTransaction } from '@actual-app/core/server/transactions/categorization-plugins';
 import { OpenRouter } from '@openrouter/sdk';
 import type { ChatResult } from '@openrouter/sdk/models';
 import type {
@@ -11,6 +10,8 @@ import type {
   SendChatCompletionRequestResponse,
 } from '@openrouter/sdk/models/operations';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import type { CategorizationTransaction } from '#server/transactions/categorization-plugins';
 
 import { createOpenRouterPlugin } from './openrouter';
 import type {

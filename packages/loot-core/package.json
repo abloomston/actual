@@ -65,6 +65,11 @@
       "electron-renderer": "./src/platform/client/connection/index.electron.ts",
       "default": "./src/platform/client/connection/index.ts"
     },
+    "#server/categorization/provider": {
+      "electron": "./src/server/categorization/provider.electron.ts",
+      "api": "./src/server/categorization/provider.api.ts",
+      "default": "./src/server/categorization/provider.ts"
+    },
     "#server/encryption/encryption-internals": {
       "electron": "./src/server/encryption/encryption-internals.electron.ts",
       "api": "./src/server/encryption/encryption-internals.api.ts",
@@ -197,6 +202,7 @@
   },
   "dependencies": {
     "@jlongster/sql.js": "^1.6.7",
+    "@openrouter/sdk": "1.2.35",
     "@rschedule/core": "^1.5.0",
     "@rschedule/standard-date-adapter": "^1.5.0",
     "absurd-sql": "0.0.54",
@@ -211,6 +217,7 @@
     "lru-cache": "^11.5.2",
     "mitt": "^3.0.1",
     "uuid": "^14.0.2",
+    "vectra": "0.15.0",
     "xml2js": "^0.6.2"
   },
   "devDependencies": {

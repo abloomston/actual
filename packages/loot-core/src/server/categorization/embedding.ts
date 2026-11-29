@@ -1,9 +1,10 @@
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 
-import type { CategorizationTransaction } from '@actual-app/core/server/transactions/categorization-plugins';
 import { LocalIndex } from 'vectra';
 import type { MetadataFilter } from 'vectra';
+
+import type { CategorizationTransaction } from '#server/transactions/categorization-plugins';
 
 import { OPENROUTER_ZDR_PROVIDER_PREFERENCES } from './openrouter';
 import type {

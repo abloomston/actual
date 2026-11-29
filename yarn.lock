@@ -28,7 +28,6 @@ __metadata:
   version: 0.0.0-use.local
   resolution: "@actual-app/api@workspace:packages/api"
   dependencies:
-    "@actual-app/categorization-plugins": "workspace:*"
     "@actual-app/core": "workspace:*"
     "@actual-app/crdt": "workspace:*"
     "@actual-app/vite-plugin-peggy": "workspace:*"
@@ -41,20 +40,6 @@ __metadata:
     uuid: "npm:^14.0.2"
     vite: "npm:^8.1.5"
     vite-plugin-node-polyfills: "patch:vite-plugin-node-polyfills@npm%3A0.28.0#~/.yarn/patches/vite-plugin-node-polyfills-npm-0.28.0-bac39616ee.patch"
-    vitest: "npm:^5.0.0"
-  languageName: unknown
-  linkType: soft
-
-"@actual-app/categorization-plugins@workspace:*, @actual-app/categorization-plugins@workspace:packages/categorization-plugins":
-  version: 0.0.0-use.local
-  resolution: "@actual-app/categorization-plugins@workspace:packages/categorization-plugins"
-  dependencies:
-    "@actual-app/core": "workspace:*"
-    "@openrouter/sdk": "npm:1.2.35"
-    "@types/node": "npm:^22.20.1"
-    "@typescript/native-preview": "npm:beta"
-    vectra: "npm:0.15.0"
-    vite: "npm:^8.1.5"
     vitest: "npm:^5.0.0"
   languageName: unknown
   linkType: soft
@@ -133,6 +118,7 @@ __metadata:
     "@actual-app/crdt": "workspace:*"
     "@actual-app/vite-plugin-peggy": "workspace:*"
     "@jlongster/sql.js": "npm:^1.6.7"
+    "@openrouter/sdk": "npm:1.2.35"
     "@rschedule/core": "npm:^1.5.0"
     "@rschedule/standard-date-adapter": "npm:^1.5.0"
     "@types/better-sqlite3": "npm:^7.6.13"
@@ -168,6 +154,7 @@ __metadata:
     typescript-strict-plugin: "npm:^2.4.4"
     util: "npm:^0.12.5"
     uuid: "npm:^14.0.2"
+    vectra: "npm:0.15.0"
     vite: "npm:^8.1.5"
     vite-plugin-node-polyfills: "patch:vite-plugin-node-polyfills@npm%3A0.28.0#~/.yarn/patches/vite-plugin-node-polyfills-npm-0.28.0-bac39616ee.patch"
     vitest: "npm:^5.0.0"

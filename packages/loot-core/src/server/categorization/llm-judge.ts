@@ -1,8 +1,9 @@
+import type { ChatRequest } from '@openrouter/sdk/models';
+
 import type {
   CategorizationPluginResult,
   CategorizationTransaction,
-} from '@actual-app/core/server/transactions/categorization-plugins';
-import type { ChatRequest } from '@openrouter/sdk/models';
+} from '#server/transactions/categorization-plugins';
 
 import type { CategorizationCategory } from './embedding';
 import { OPENROUTER_ZDR_PROVIDER_PREFERENCES } from './openrouter';
@@ -213,14 +214,12 @@ function parseJudgeResult(
   }
 
   const reasoning = parsed.reasoning;
-  const category = parsed.category;
+  const rawCategory = parsed.category;
   const confidence = parsed.confidence;
   const categoryIds = new Set(categories.map(item => item.id));
 
   if (
     typeof reasoning !== 'string' ||
-    (category !== null &&
-      (typeof category !== 'string' || !categoryIds.has(category))) ||
     typeof confidence !== 'number' ||
     !Number.isFinite(confidence) ||
     confidence < 0 ||
@@ -229,7 +228,17 @@ function parseJudgeResult(
     throw new Error('LLM judge returned an invalid categorization result');
   }
 
-  return { reasoning, category, confidence };
+  // The category is narrowed in its own statements. Compound inside the check
+  // above it only type guards when `strictNullChecks` is on, and loot-core is
+  // still compiled with it off.
+  if (rawCategory === null) {
+    return { reasoning, category: null, confidence };
+  }
+  if (typeof rawCategory !== 'string' || !categoryIds.has(rawCategory)) {
+    throw new Error('LLM judge returned an invalid categorization result');
+  }
+
+  return { reasoning, category: rawCategory, confidence };
 }
 
 /**

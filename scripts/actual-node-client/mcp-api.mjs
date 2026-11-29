@@ -443,8 +443,9 @@ export const TOOL_DEFINITIONS = [
     z.object({ id: z.string().min(1) }),
     (api, args, session) =>
       api.loadBudget(args.id).then(result => {
+        // The server registers the categorization plugins while loading the
+        // budget, so the client has nothing to configure here.
         session.markBudgetLoaded(args.id);
-        session.configureCategorizationPlugin(args.id);
         return result;
       }),
     { apiMethod: 'loadBudget' },
@@ -480,7 +481,6 @@ export const TOOL_DEFINITIONS = [
         filename: args.filename,
       });
       session.markBudgetLoaded(result.id);
-      session.configureCategorizationPlugin(result.id);
       return result;
     },
     { apiMethod: 'importBudget', destructive: true },
@@ -1260,7 +1260,6 @@ export class ActualApiSession {
     await this.ensureDir(dataDir);
     const api = await this.getApi();
     this.core = await api.init({ dataDir, serverURL, password });
-    api.enableDefaultCategorizationPlugin?.();
     this.initialized = true;
     this.config = { serverURL, dataDir };
 
@@ -1293,7 +1292,6 @@ export class ActualApiSession {
       encryptionPassword ? { password: encryptionPassword } : undefined,
     );
     this.markBudgetLoaded(result?.id || syncId);
-    this.configureCategorizationPlugin(result?.id || syncId);
     return result;
   }
 
@@ -1335,11 +1333,6 @@ export class ActualApiSession {
 
   markBudgetLoaded(id) {
     this.loadedBudgetId = id;
-  }
-
-  configureCategorizationPlugin(budgetId = this.loadedBudgetId) {
-    if (!budgetId || !this.api) return;
-    this.api.configureDefaultCategorizationPlugin?.(budgetId);
   }
 
   markBudgetClosed() {
