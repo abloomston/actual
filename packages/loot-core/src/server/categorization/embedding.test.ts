@@ -9,11 +9,13 @@ import type { CategorizationTransaction } from '#server/transactions/categorizat
 import {
   createEmbeddingPlugin,
   createOpenRouterPlugin,
+  createVectraEmbeddingVectorStore,
   OPENROUTER_LOG_FILE_ENV_VAR,
   serializeTransactionForEmbedding,
 } from './index';
 import type {
   CategorizationCategory,
+  EmbeddingVectorStore,
   OpenRouterEmbeddingTransport,
 } from './index';
 
@@ -66,7 +68,10 @@ describe('embedding categorization plugin', () => {
       transport: async () => ({ choices: [] }),
       embeddingTransport: embed,
     });
-    const plugin = createEmbeddingPlugin({ base, indexPath });
+    const plugin = createEmbeddingPlugin({
+      base,
+      vectorStore: createVectraEmbeddingVectorStore(indexPath),
+    });
 
     try {
       await plugin.indexTransaction(
@@ -110,7 +115,7 @@ describe('embedding categorization plugin', () => {
     const plugin = createEmbeddingPlugin({
       base,
       budgetKey: 'budget-a',
-      indexPath,
+      vectorStore: createVectraEmbeddingVectorStore(indexPath),
     });
 
     const categories: CategorizationCategory[] = [
@@ -166,5 +171,92 @@ describe('embedding categorization plugin', () => {
     } finally {
       await rm(indexPath, { recursive: true, force: true });
     }
+  });
+
+  it('asks a store that can batch for one retrieval per transaction, not per category', async () => {
+    const query = vi.fn(async () => []);
+    const queryBatch = vi.fn<NonNullable<EmbeddingVectorStore['queryBatch']>>(
+      async (_vector, _topK, filters) => filters.map(() => []),
+    );
+    const base = createOpenRouterPlugin({
+      transport: async () => ({ choices: [] }),
+      embeddingTransport: async ({ model }) => ({
+        data: [{ embedding: [1, 0] }],
+        model,
+      }),
+    });
+    const plugin = createEmbeddingPlugin({
+      base,
+      budgetKey: 'budget-a',
+      vectorStore: {
+        // A store that answers everything from memory: nothing to open, write or
+        // drop in this test.
+        ensure: async () => undefined,
+        upsert: async () => undefined,
+        delete: async () => undefined,
+        query,
+        queryBatch,
+      },
+    });
+
+    await plugin.queryClosestByCategory(
+      makeTransaction(),
+      [
+        { id: 'groceries', name: 'Groceries' },
+        { id: 'dining', name: 'Dining' },
+        { id: 'transport', name: 'Transport' },
+      ],
+      5,
+    );
+
+    // A store kept on another machine is queried over the network: three
+    // categories must not become three requests.
+    expect(queryBatch).toHaveBeenCalledTimes(1);
+    expect(query).not.toHaveBeenCalled();
+    expect(
+      (
+        queryBatch.mock.calls[0] as unknown as [
+          number[],
+          number,
+          { $and: { category?: { $eq: string } }[] }[],
+        ]
+      )[2].map(
+        filter =>
+          filter.$and.find(clause => 'category' in clause)?.category?.$eq,
+      ),
+    ).toEqual(['groceries', 'dining', 'transport']);
+  });
+
+  it('falls back to one query per category for a store without batching', async () => {
+    const query = vi.fn(async () => []);
+    const base = createOpenRouterPlugin({
+      transport: async () => ({ choices: [] }),
+      embeddingTransport: async ({ model }) => ({
+        data: [{ embedding: [1, 0] }],
+        model,
+      }),
+    });
+    const plugin = createEmbeddingPlugin({
+      base,
+      budgetKey: 'budget-a',
+      vectorStore: {
+        // The same, without batching: retrieval must fall back per category.
+        ensure: async () => undefined,
+        upsert: async () => undefined,
+        delete: async () => undefined,
+        query,
+      },
+    });
+
+    await plugin.queryClosestByCategory(
+      makeTransaction(),
+      [
+        { id: 'groceries', name: 'Groceries' },
+        { id: 'dining', name: 'Dining' },
+      ],
+      5,
+    );
+
+    expect(query).toHaveBeenCalledTimes(2);
   });
 });

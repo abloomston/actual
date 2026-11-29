@@ -5,6 +5,7 @@ type ServerConfig = {
   BASE_SERVER: string;
   SYNC_SERVER: string;
   SIGNUP_SERVER: string;
+  CATEGORIZATION_SERVER: string;
   GOCARDLESS_SERVER: string;
   SIMPLEFIN_SERVER: string;
   PLUGGYAI_SERVER: string;
@@ -28,7 +29,7 @@ export function isValidBaseURL(base: string): boolean {
   }
 }
 
-export function setServer(url: string): void {
+export function setServer(url: string | null): void {
   if (url == null) {
     config = null;
   } else {
@@ -44,6 +45,9 @@ export function getServer(url?: string): ServerConfig | null {
         BASE_SERVER: url,
         SYNC_SERVER: joinURL(url, '/sync'),
         SIGNUP_SERVER: joinURL(url, '/account'),
+        // LLM categorization runs here when the budget engine does not: the
+        // server holds the OpenRouter key and the embedding index.
+        CATEGORIZATION_SERVER: joinURL(url, '/categorization'),
         GOCARDLESS_SERVER: joinURL(url, '/gocardless'),
         SIMPLEFIN_SERVER: joinURL(url, '/simplefin'),
         PLUGGYAI_SERVER: joinURL(url, '/pluggyai'),

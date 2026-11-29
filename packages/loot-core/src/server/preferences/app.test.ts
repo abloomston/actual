@@ -5,11 +5,18 @@ import { ensureLlmCategorizationPlugin } from '#server/categorization/provider';
 import { handlers } from '#server/main';
 import { runHandler } from '#server/mutators';
 
-vi.mock('#server/categorization/provider', () => ({
-  isLlmCategorizationSupported: true,
-  ensureLlmCategorizationPlugin: vi.fn(async () => true),
-  unregisterLlmCategorizationPlugin: vi.fn(),
-}));
+vi.mock('#server/categorization/provider', async () => {
+  // The real provider, with only the registration swapped: what is being tested
+  // here is what the handler reports, not how the stack is built.
+  const actual = await vi.importActual<Record<string, unknown>>(
+    '#server/categorization/provider',
+  );
+  return {
+    ...actual,
+    ensureLlmCategorizationPlugin: vi.fn(async () => true),
+    unregisterLlmCategorizationPlugin: vi.fn(),
+  };
+});
 
 describe('global amount abbreviation preference', () => {
   const storage = new Map<string, unknown>();

@@ -1,6 +1,7 @@
 import { logger } from '#platform/server/log';
 import {
   ensureLlmCategorizationPlugin,
+  getLlmCategorizationSettings,
   isLlmCategorizationSupported,
 } from '#server/categorization/provider';
 import * as db from '#server/db';
@@ -13,7 +14,6 @@ import type {
 } from '#server/transactions/categorization-plugins';
 import type { TransactionEntity } from '#types/models';
 
-import { getLlmCategorizationSettings } from './settings';
 import type { LlmCategorizationSettings } from './settings';
 
 /**
@@ -189,7 +189,7 @@ export async function autoCategorizeIngestedTransactions(
     return [];
   }
 
-  if (!isLlmCategorizationSupported || !settings.enabled) {
+  if (!isLlmCategorizationSupported() || !settings.enabled) {
     return [];
   }
   if (!settings.autoCategorizeOnIngest) {

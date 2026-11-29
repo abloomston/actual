@@ -12,13 +12,18 @@ import {
 import { getCategorizationCategories } from './categories';
 import type {
   EnsureLlmCategorizationPlugin,
+  GetLlmCategorizationStatus,
+  GetLlmCategorizationSupport,
+  IsLlmCategorizationSupported,
   UnregisterLlmCategorizationPlugin,
-} from './provider';
+} from './provider-types';
 import {
   EMBEDDING_INDEX_DIRNAME,
   getLlmCategorizationSettings,
   getLlmCategorizationSignature,
+  hasOpenRouterApiKey,
 } from './settings';
+import { createVectraEmbeddingVectorStore } from './vector-store-vectra';
 
 import {
   createEmbeddingLlmJudgePlugin,
@@ -27,6 +32,16 @@ import {
   createOpenRouterLogger,
   createOpenRouterPlugin,
 } from './index';
+
+export type {
+  EnsureLlmCategorizationPlugin,
+  GetLlmCategorizationSettings,
+  GetLlmCategorizationStatus,
+  GetLlmCategorizationSupport,
+  IsLlmCategorizationSupported,
+  LlmCategorizationStatus,
+  UnregisterLlmCategorizationPlugin,
+} from './provider-types';
 
 /**
  * Server-side registration of the default OpenRouter categorization stack.
@@ -39,8 +54,24 @@ import {
 export const DEFAULT_CATEGORIZATION_PLUGIN_ID =
   'actual-default-embedding-llm-judge';
 
-/** loot-core runs on the server here, so the stack is available. */
-export const isLlmCategorizationSupported: boolean = true;
+/** loot-core runs on the server here, so the stack is always available. */
+export const isLlmCategorizationSupported: IsLlmCategorizationSupported = () =>
+  true;
+
+/** This process is the one that holds the key: the answer is the environment. */
+export const getLlmCategorizationSupport: GetLlmCategorizationSupport =
+  async () => ({
+    supported: true,
+    hasApiKey: hasOpenRouterApiKey(),
+  });
+
+export { getLlmCategorizationSettings } from './settings';
+
+export const getLlmCategorizationStatus: GetLlmCategorizationStatus =
+  async () => ({
+    ...(await getLlmCategorizationSettings()),
+    supported: true,
+  });
 
 let registeredSignature: string | null = null;
 let registeredPluginId: string | null = null;
@@ -145,7 +176,10 @@ async function buildCategorizationStack(): Promise<boolean> {
       base,
       budgetKey: budgetId,
       embeddingModel: settings.embeddingModel,
-      indexPath: getEmbeddingIndexPath(budgetId),
+      // The index lives next to the budget, on the machine that owns it.
+      vectorStore: createVectraEmbeddingVectorStore(
+        getEmbeddingIndexPath(budgetId),
+      ),
     });
     const judge = createLlmJudgePlugin({
       base,

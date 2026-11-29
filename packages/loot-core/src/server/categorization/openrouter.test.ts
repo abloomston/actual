@@ -52,7 +52,7 @@ describe('createOpenRouterPlugin', () => {
 
     try {
       const plugin = createOpenRouterPlugin();
-      expect(plugin.openRouter._options.apiKey).toBe('environment-key');
+      expect(plugin.openRouter!._options.apiKey).toBe('environment-key');
     } finally {
       if (previousKey === undefined) {
         delete process.env.ACTUAL__OPENROUTER_API_KEY;
@@ -70,7 +70,7 @@ describe('createOpenRouterPlugin', () => {
 
     try {
       const plugin = createOpenRouterPlugin();
-      expect(plugin.openRouter._options.apiKey).toBe('');
+      expect(plugin.openRouter!._options.apiKey).toBe('');
     } finally {
       if (previousActualKey === undefined) {
         delete process.env.ACTUAL__OPENROUTER_API_KEY;
@@ -122,10 +122,10 @@ describe('createOpenRouterPlugin', () => {
       object: 'list',
     } satisfies CreateEmbeddingsResponseBody;
     const chatSend = vi
-      .spyOn(plugin.openRouter.chat, 'send')
+      .spyOn(plugin.openRouter!.chat, 'send')
       .mockResolvedValue(chatResponse);
     const embeddingGenerate = vi
-      .spyOn(plugin.openRouter.embeddings, 'generate')
+      .spyOn(plugin.openRouter!.embeddings, 'generate')
       .mockResolvedValue(embeddingResponse);
 
     await plugin.sendChatCompletion({ model: 'test/model', messages: [] });

@@ -5,10 +5,13 @@ import type {
   CategorizationTransaction,
 } from '#server/transactions/categorization-plugins';
 
+import { describeError } from './describe-error';
 import type { CategorizationCategory } from './embedding';
-import { OPENROUTER_ZDR_PROVIDER_PREFERENCES } from './openrouter';
-import type { OpenRouterChatRequest, OpenRouterPlugin } from './openrouter';
-import { describeError } from './openrouter-log';
+import { OPENROUTER_ZDR_PROVIDER_PREFERENCES } from './openrouter-protocol';
+import type {
+  OpenRouterChatRequest,
+  OpenRouterPlugin,
+} from './openrouter-protocol';
 
 /**
  * Default judge model.

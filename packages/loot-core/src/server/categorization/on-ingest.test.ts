@@ -21,11 +21,18 @@ const ensurePlugin = vi.hoisted(() => vi.fn(async () => true));
 
 // The provider builds the real OpenRouter stack; these tests cover the
 // ingestion hook, which decides whether to categorize and what it saves.
-vi.mock('#server/categorization/provider', () => ({
-  isLlmCategorizationSupported: true,
-  ensureLlmCategorizationPlugin: ensurePlugin,
-  unregisterLlmCategorizationPlugin: vi.fn(),
-}));
+vi.mock('#server/categorization/provider', async () => {
+  // The real provider, with only the registration swapped: what is being tested
+  // here is what the handler reports, not how the stack is built.
+  const actual = await vi.importActual<Record<string, unknown>>(
+    '#server/categorization/provider',
+  );
+  return {
+    ...actual,
+    ensureLlmCategorizationPlugin: ensurePlugin,
+    unregisterLlmCategorizationPlugin: vi.fn(),
+  };
+});
 
 async function createTestData() {
   await db.insertAccount({ id: 'checking', name: 'Checking' });

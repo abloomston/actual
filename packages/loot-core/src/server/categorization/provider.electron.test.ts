@@ -26,6 +26,13 @@ const PLUGIN_ID = 'actual-default-embedding-llm-judge';
 const state = vi.hoisted(() => ({
   budgetId: 'budget-1' as string | null,
   log: vi.fn(),
+  createVectraEmbeddingVectorStore: vi.fn((folderPath: string) => ({
+    folderPath,
+    ensure: vi.fn(),
+    upsert: vi.fn(),
+    delete: vi.fn(),
+    query: vi.fn(async () => []),
+  })),
   createOpenRouterLogger: vi.fn(() => ({ log: state.log })),
   createOpenRouterPlugin: vi.fn((options: { id?: string } = {}) => ({
     id: options.id ?? 'actual-openrouter-base',
@@ -39,14 +46,14 @@ const state = vi.hoisted(() => ({
       base: { id: string };
       budgetKey?: string;
       embeddingModel?: string;
-      indexPath?: string;
+      vectorStore?: { folderPath: string };
     }) => ({
       id: `${options.base.id}-embeddings`,
       enabled: true,
       needsCategorizedTransactions: false,
       budgetKey: options.budgetKey,
       embeddingModel: options.embeddingModel,
-      indexPath: options.indexPath,
+      folderPath: options.vectorStore?.folderPath,
       categorize: vi.fn(() => null),
     }),
   ),
@@ -75,6 +82,10 @@ const state = vi.hoisted(() => ({
       categorize: vi.fn(() => null),
     }),
   ),
+}));
+
+vi.mock('./vector-store-vectra', () => ({
+  createVectraEmbeddingVectorStore: state.createVectraEmbeddingVectorStore,
 }));
 
 vi.mock('./index', () => ({
@@ -151,8 +162,12 @@ describe('server-side LLM categorization provider', () => {
       expect.objectContaining({
         budgetKey: 'budget-1',
         embeddingModel: DEFAULT_OPENROUTER_EMBEDDING_MODEL,
-        indexPath: `/tmp/actual-test-data/${EMBEDDING_INDEX_DIRNAME}/budget-1`,
       }),
+    );
+    // The index lives next to the budget, one folder per budget, so switching
+    // budgets cannot mix vector spaces.
+    expect(state.createVectraEmbeddingVectorStore).toHaveBeenCalledWith(
+      `/tmp/actual-test-data/${EMBEDDING_INDEX_DIRNAME}/budget-1`,
     );
     expect(state.createLlmJudgePlugin).toHaveBeenCalledWith(
       expect.objectContaining({ llmModel: DEFAULT_LLM_JUDGE_MODEL }),
@@ -169,10 +184,10 @@ describe('server-side LLM categorization provider', () => {
     await expect(ensureLlmCategorizationPlugin()).resolves.toBe(true);
 
     expect(state.createEmbeddingPlugin).toHaveBeenLastCalledWith(
-      expect.objectContaining({
-        budgetKey: 'budget-2',
-        indexPath: `/tmp/actual-test-data/${EMBEDDING_INDEX_DIRNAME}/budget-2`,
-      }),
+      expect.objectContaining({ budgetKey: 'budget-2' }),
+    );
+    expect(state.createVectraEmbeddingVectorStore).toHaveBeenLastCalledWith(
+      `/tmp/actual-test-data/${EMBEDDING_INDEX_DIRNAME}/budget-2`,
     );
     expect(registeredPlugins()).toEqual([PLUGIN_ID]);
   });
