@@ -79,13 +79,40 @@ describe('categorization plugins', () => {
     );
     registerCategorizationPlugin({ id: 'history-plugin', categorize });
 
-    const transaction = await runRules(makeTransaction());
-
-    expect(transaction.category).toBe(groceries);
+    await expect(runCategorizationPlugins(makeTransaction())).resolves.toEqual({
+      category: groceries,
+      confidence: 0.75,
+      pluginId: 'history-plugin',
+    });
     expect(categorize).toHaveBeenCalledOnce();
     await expect(getCategorizedTransactions()).resolves.toEqual([
       expect.objectContaining({ id: 'history', category: groceries }),
     ]);
+  });
+
+  it('keeps categorization out of the rules path', async () => {
+    // `runRules` runs on every transaction a sync fetched, on rule previews,
+    // and on schedule forecasts. None of those may cost a categorization call.
+    const { groceries, dining } = await createTestData();
+    await insertRule({
+      stage: null,
+      conditionsOp: 'and',
+      conditions: [{ op: 'is', field: 'imported_payee', value: 'Market' }],
+      actions: [{ op: 'set', field: 'category', value: groceries }],
+    });
+
+    const categorize = vi.fn(() => ({ category: dining, confidence: 1 }));
+    registerCategorizationPlugin({ id: 'never-called', categorize });
+
+    const ruled = await runRules(
+      makeTransaction({ category: null, imported_payee: 'Market' }),
+    );
+    const plain = await runRules(makeTransaction({ category: null }));
+
+    // Rules still do their job; the plugin is not consulted on either path.
+    expect(ruled.category).toBe(groceries);
+    expect(plain.category).toBeNull();
+    expect(categorize).not.toHaveBeenCalled();
   });
 
   it('selects the highest-confidence enabled plugin and supports skipping', async () => {
@@ -260,43 +287,27 @@ describe('categorization plugins', () => {
   });
 
   it('gives a rule-assigned category precedence over plugins', async () => {
-    const { groceries, dining } = await createTestData();
-    await insertRule({
-      stage: null,
-      conditionsOp: 'and',
-      conditions: [{ op: 'is', field: 'imported_payee', value: 'Market' }],
-      actions: [{ op: 'set', field: 'category', value: groceries }],
-    });
-
-    const categorize = vi.fn(() => ({ category: dining, confidence: 1 }));
+    const { groceries } = await createTestData();
+    const categorize = vi.fn(() => ({ category: groceries, confidence: 1 }));
     registerCategorizationPlugin({ id: 'competing-plugin', categorize });
 
-    const transaction = await runRules(
-      makeTransaction({ imported_payee: 'Market' }),
-    );
-
-    expect(transaction.category).toBe(groceries);
+    await expect(
+      runCategorizationPlugins(makeTransaction({ category: groceries }), {
+        categorizedByRule: true,
+      }),
+    ).resolves.toBeNull();
     expect(categorize).not.toHaveBeenCalled();
   });
 
-  it('categorizes transactions added through the account import path', async () => {
+  it('does not categorize transactions added through the account import path', async () => {
+    // Categorizing an ingest is the hook's job — covered by `on-ingest.test.ts`
+    // and `accounts/sync-categorization-ingest.test.ts` — not the rules path's:
+    // the import path previews every fetched transaction before it knows what
+    // it will write, so a model call here is a cost with no guaranteed effect.
     const { groceries } = await createTestData();
-    await db.insertTransaction({
-      id: 'history',
-      account: 'checking',
-      date: '2024-01-01',
-      amount: -500,
-      category: groceries,
-    });
 
-    registerCategorizationPlugin({
-      id: 'import-plugin',
-      categorize: async (_transaction, categorizedTransactions) => {
-        return categorizedTransactions.some(t => t.id === 'history')
-          ? { category: groceries, confidence: 0.8 }
-          : null;
-      },
-    });
+    const categorize = vi.fn(() => ({ category: groceries, confidence: 0.8 }));
+    registerCategorizationPlugin({ id: 'import-plugin', categorize });
 
     const ids = await addTransactions('checking', [
       {
@@ -308,11 +319,12 @@ describe('categorization plugins', () => {
 
     const id = ids?.[0];
     expect(id).toBeDefined();
+    expect(categorize).not.toHaveBeenCalled();
     if (!id) {
       throw new Error('Expected an imported transaction id');
     }
 
     const transaction = await db.getTransaction(id);
-    expect(transaction.category).toBe(groceries);
+    expect(transaction.category).toBeNull();
   });
 });

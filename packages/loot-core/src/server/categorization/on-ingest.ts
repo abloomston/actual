@@ -18,7 +18,9 @@ import type { LlmCategorizationSettings } from './settings';
 
 /**
  * Auto-categorization of transactions as they are ingested: bank sync, file
- * import, and API inserts all end up here.
+ * import, and API inserts all end up here. It is the only automatic pass —
+ * `runRules` applies rules and nothing else, because it also runs on previews
+ * and on transactions that will not be written.
  *
  * The hook runs *after* the transactions have been written, as its own batch
  * update. An ingest therefore never waits on the correctness of a model call
