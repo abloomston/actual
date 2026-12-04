@@ -54,7 +54,10 @@ type RegisteredCategorizationPlugin = CategorizationPlugin & {
 
 export type CategorizationOptions = {
   categorizedTransactions?: readonly CategorizationTransaction[];
-  /** True when a normal transaction rule has already assigned the category. */
+  /**
+   * True when a normal transaction rule has already assigned the category, in
+   * which case the rules win and no plugin is asked.
+   */
   categorizedByRule?: boolean;
 };
 
@@ -306,6 +309,11 @@ export async function runCategorizationPlugins(
  *
  * This function does not persist the transaction. Callers can use the
  * returned transaction as part of their existing transaction write path.
+ *
+ * It is for callers that are committing a transaction or asking for it to be
+ * categorized. `runRules` is not one of them: it runs on previews and on every
+ * transaction a sync fetched, so a model call there is both a cost and a write
+ * the user did not ask for — see `autoCategorizeIngestedTransactions`.
  */
 export async function categorizeTransaction(
   transaction: TransactionEntity,

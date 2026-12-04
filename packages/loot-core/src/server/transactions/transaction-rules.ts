@@ -48,8 +48,6 @@ import type {
   TransactionEntity,
 } from '#types/models';
 
-import { categorizeTransaction } from './categorization-plugins';
-
 import { batchUpdateTransactions } from '.';
 
 // TODO: Detect if it looks like the user is creating a rename rule
@@ -336,7 +334,21 @@ export async function getAllRuleIdsFromSchedules(
   return ruleIds;
 }
 
-// Runner
+/**
+ * Apply the transaction rules that match `trans` and return the result.
+ *
+ * This is deliberately rules-only: it never runs the categorization plugins.
+ * `runRules` is a pure preview of "what would these rules do" and is called on
+ * paths that must stay cheap and side-effect free — every transaction a bank
+ * sync or file import fetched (before it is even known whether anything will
+ * be written), the rule editor's match preview, schedule forecasts, transfer
+ * counterparts, and the "apply rules"/transaction-edit previews in the UI.
+ * Categorizing there means a model call per row, an answer the caller usually
+ * throws away, and a suggestion written into a transaction the user is still
+ * typing. Categorization belongs to the places that commit a transaction
+ * (`autoCategorizeIngestedTransactions` in `#server/categorization/on-ingest`)
+ * or to an explicit request (`runCategorizationPlugins`).
+ */
 export async function runRules(
   trans,
   accounts: Map<string, db.DbAccount> | null = null,
@@ -363,7 +375,6 @@ export async function runRules(
     includeBalance: false,
   });
   let lastCategoryIdForGroup: string | null = finalTrans.category ?? null;
-  let categorizedByRule = false;
 
   async function applyRule(rule: Rule, force = false) {
     if (!force && !rule.evalConditions(finalTrans)) {
@@ -372,18 +383,6 @@ export async function runRules(
 
     await ensureBalanceFor(rule);
     const changes = rule.execActions(finalTrans);
-    if (
-      changes.category != null ||
-      (rule.actions.some(
-        action =>
-          action.op === 'set' &&
-          action.field === 'category' &&
-          action.value != null,
-      ) &&
-        finalTrans.category != null)
-    ) {
-      categorizedByRule = true;
-    }
     finalTrans = Object.assign({}, finalTrans, changes);
   }
 
@@ -457,10 +456,7 @@ export async function runRules(
     }
   }
 
-  const finalized = await finalizeTransactionForRules(finalTrans);
-  return categorizeTransaction(finalized, {
-    categorizedByRule,
-  });
+  return finalizeTransactionForRules(finalTrans);
 }
 
 function conditionSpecialCases(cond: Condition | null): Condition | null {
