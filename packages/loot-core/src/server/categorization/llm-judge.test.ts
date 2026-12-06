@@ -495,7 +495,9 @@ const sampleReferences: LlmJudgeReference[] = Array.from(
     return {
       categoryId: sampleCategories[category].id,
       categoryName: sampleCategories[category].name,
-      similarity: Number((0.61 + index / 100000).toFixed(16)),
+      // A full double, which is what a computed cosine score is in JavaScript
+      // before the allowlist rounds it to 4 decimals.
+      similarity: Math.sqrt(0.5 + index / 1000),
       transaction: {
         ...sampleTransaction,
         id: `r${String(index).padStart(3, '0')}-7b1d-4086-a3e5-000000000000`,
@@ -610,6 +612,43 @@ describe('LLM judge message field allowlist', () => {
     expect(segment).not.toContain('"account"');
     expect(segment).not.toContain(`"${SAMPLE_ACCOUNT_ID}"`);
     expect(segment).not.toContain('"sort_order"');
+  });
+
+  it('rounds the retrieval similarity to four decimals', () => {
+    const referencesText = (similarity: number): string =>
+      messageTexts(
+        buildLlmJudgeMessages(sampleCategories, sampleTransaction, [
+          { ...reference, similarity },
+        ]),
+      )[1];
+
+    expect(referencesText(0.7072123456789012)).toContain('"similarity":0.7072');
+    expect(referencesText(0.98765432)).toContain('"similarity":0.9877');
+    expect(referencesText(0.5)).toContain('"similarity":0.5');
+    expect(referencesText(1)).toContain('"similarity":1');
+    expect(referencesText(-0.00001)).toContain('"similarity":0');
+
+    const all = messageTexts(
+      buildLlmJudgeMessages(
+        sampleCategories,
+        sampleTransaction,
+        sampleReferences,
+      ),
+    )[1];
+    expect(all).not.toMatch(/"similarity":-?\d+\.\d{5}/);
+  });
+
+  it('still fails on a similarity that is gone or is not a number', () => {
+    expect(() =>
+      buildLlmJudgeMessages(sampleCategories, sampleTransaction, [
+        { ...reference, similarity: undefined as unknown as number },
+      ]),
+    ).toThrow(/"reference\[0\]\.similarity" is required/);
+    expect(() =>
+      buildLlmJudgeMessages(sampleCategories, sampleTransaction, [
+        { ...reference, similarity: Number.NaN },
+      ]),
+    ).toThrow(/"reference\[0\]\.similarity" must be a number/);
   });
 
   it('drops fields the entity grows later instead of passing them through', () => {
@@ -801,7 +840,8 @@ describe('LLM judge message field allowlist', () => {
       byteLength(transactionBefore) / 5,
     );
     expect(byteLength(referencesAfter)).toBeLessThan(
-      byteLength(referencesBefore) / 4,
+      // Past 5x once similarity is capped at 4 decimals as well as filtered.
+      byteLength(referencesBefore) / 5,
     );
     expect(
       byteLength(referencesAfter) +

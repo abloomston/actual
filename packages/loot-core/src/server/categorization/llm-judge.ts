@@ -138,6 +138,11 @@ function isRecord(value: unknown): value is Record<string, unknown> {
  * as worse categories. For an optional field, `null` and an absent key mean the
  * same thing to the model, so both are omitted.
  *
+ * A number field may also declare `roundTo`, which caps how many decimals
+ * reach the model (`similarity` keeps 4). Rounding is stated in the shape so
+ * the outgoing prompt stays a property of this one table rather than of
+ * whatever precision the vector store happened to return.
+ *
  * This is separate from `serializeTransactionForEmbedding`, which defines the
  * embedding input; the two must not be coupled.
  */
@@ -146,6 +151,12 @@ type JudgeFieldType = 'string' | 'number' | 'boolean';
 type JudgeScalarField = {
   readonly required: boolean;
   readonly type: JudgeFieldType;
+  /**
+   * Numbers only: how many decimals to keep. A stored double costs far more
+   * characters than the digits mean, and rounding is a presentation choice the
+   * allowlist makes explicit rather than something a caller has to remember.
+   */
+  readonly roundTo?: number;
 };
 
 type JudgeNestedField = {
@@ -177,9 +188,17 @@ const categoryShape = {
 const referenceShape = {
   categoryId: { required: true, type: 'string' },
   categoryName: { required: true, type: 'string' },
-  similarity: { required: true, type: 'number' },
+  // A retrieval score's precision past the 4th decimal changes nothing the
+  // judge can act on, and a full double is ~31 bytes an entry — ~2 KB of a
+  // 66-reference request.
+  similarity: { required: true, type: 'number', roundTo: 4 },
   transaction: { required: true, shape: transactionShape },
 } satisfies JudgeShapeFor<LlmJudgeReference>;
+
+/** Nearest value with at most `roundTo` decimals, without float artifacts. */
+function roundNumber(value: number, roundTo: number): number {
+  return Number(value.toFixed(roundTo));
+}
 
 function hasFieldType(value: unknown, type: JudgeFieldType): boolean {
   if (type === 'string') {
@@ -232,7 +251,12 @@ function projectFields(
         `LLM judge message field "${path}.${key}" must be a ${field.type}`,
       );
     }
-    projected[key] = raw;
+    projected[key] =
+      field.type === 'number' &&
+      typeof raw === 'number' &&
+      field.roundTo !== undefined
+        ? roundNumber(raw, field.roundTo)
+        : raw;
   }
 
   return projected;
