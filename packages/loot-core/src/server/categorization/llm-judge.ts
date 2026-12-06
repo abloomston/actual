@@ -115,6 +115,139 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+/**
+ * Which fields of an object are allowed into a judge message.
+ *
+ * A transaction entity carries 21 fields, and almost none of them can move a
+ * categorization decision: the account, payee, schedule, transfer and parent
+ * references are opaque UUIDs, the sync and UI flags (`cleared`, `reconciled`,
+ * `tombstone`, `starting_balance_flag`, `sort_order`, `is_parent`, `is_child`)
+ * say nothing about the merchant, and `raw_synced_data` is a JSON blob that
+ * re-states fields the entity already has — over half of a bank-imported object.
+ * What the judge decides from is merchant text (`imported_payee`, `notes`), the
+ * amount and the date.
+ *
+ * Allowlists rather than denylists on purpose: a denylist lets every column
+ * added to `transactions` join the prompt silently, which grows an outgoing
+ * request nobody chose and changes the cached prompt prefix.
+ *
+ * Each field is declared required or optional. A required field that is
+ * missing, null, or of the wrong type fails the message build instead of being
+ * dropped — that error is the tripwire for a structural change (a rename or a
+ * removed field) which would otherwise degrade the prompt quietly and come back
+ * as worse categories. For an optional field, `null` and an absent key mean the
+ * same thing to the model, so both are omitted.
+ *
+ * This is separate from `serializeTransactionForEmbedding`, which defines the
+ * embedding input; the two must not be coupled.
+ */
+type JudgeFieldType = 'string' | 'number' | 'boolean';
+
+type JudgeScalarField = {
+  readonly required: boolean;
+  readonly type: JudgeFieldType;
+};
+
+type JudgeNestedField = {
+  readonly required: boolean;
+  readonly shape: JudgeShape;
+};
+
+type JudgeField = JudgeScalarField | JudgeNestedField;
+
+type JudgeShape = Readonly<Record<string, JudgeField>>;
+
+/** Keys of `T` are the only ones a shape may name, so a typo fails typecheck. */
+type JudgeShapeFor<T> = { readonly [K in keyof T]?: JudgeField };
+
+const transactionShape = {
+  amount: { required: true, type: 'number' },
+  date: { required: true, type: 'string' },
+  imported_payee: { required: false, type: 'string' },
+  notes: { required: false, type: 'string' },
+} satisfies JudgeShapeFor<CategorizationTransaction>;
+
+const categoryShape = {
+  id: { required: true, type: 'string' },
+  name: { required: true, type: 'string' },
+  group: { required: false, type: 'string' },
+  note: { required: false, type: 'string' },
+} satisfies JudgeShapeFor<CategorizationCategory>;
+
+const referenceShape = {
+  categoryId: { required: true, type: 'string' },
+  categoryName: { required: true, type: 'string' },
+  similarity: { required: true, type: 'number' },
+  transaction: { required: true, shape: transactionShape },
+} satisfies JudgeShapeFor<LlmJudgeReference>;
+
+function hasFieldType(value: unknown, type: JudgeFieldType): boolean {
+  if (type === 'string') {
+    return typeof value === 'string';
+  }
+  if (type === 'boolean') {
+    return typeof value === 'boolean';
+  }
+  // NaN and Infinity would survive as `null` in the serialized JSON, which is
+  // exactly the silent degradation a required field exists to prevent.
+  return typeof value === 'number' && Number.isFinite(value);
+}
+
+/**
+ * Copies the allowlisted fields of `value` into a new object, keyed by `path`
+ * in the error messages so a caller can tell which object went wrong.
+ */
+function projectFields(
+  path: string,
+  value: unknown,
+  shape: JudgeShape,
+): Record<string, unknown> {
+  if (!isRecord(value)) {
+    throw new Error(`LLM judge message field "${path}" must be an object`);
+  }
+
+  const projected: Record<string, unknown> = {};
+
+  for (const [key, field] of Object.entries(shape)) {
+    const raw = value[key];
+
+    if (raw === undefined || raw === null) {
+      if (field.required) {
+        throw new Error(
+          `LLM judge message field "${path}.${key}" is required but ${
+            raw === undefined ? 'is missing' : 'is null'
+          }`,
+        );
+      }
+      continue;
+    }
+
+    if ('shape' in field) {
+      projected[key] = projectFields(`${path}.${key}`, raw, field.shape);
+      continue;
+    }
+
+    if (!hasFieldType(raw, field.type)) {
+      throw new Error(
+        `LLM judge message field "${path}.${key}" must be a ${field.type}`,
+      );
+    }
+    projected[key] = raw;
+  }
+
+  return projected;
+}
+
+function projectFieldsList(
+  label: string,
+  values: readonly unknown[],
+  shape: JudgeShape,
+): Record<string, unknown>[] {
+  return values.map((value, index) =>
+    projectFields(`${label}[${index}]`, value, shape),
+  );
+}
+
 function stableJson(value: unknown): string {
   if (Array.isArray(value)) {
     return `[${value.map(stableJson).join(',')}]`;
@@ -140,7 +273,7 @@ function categoryCatalog(
 ): string {
   return categories.length === 0
     ? 'No categories are available. Return category as null.'
-    : stableJson(categories);
+    : stableJson(projectFieldsList('category', categories, categoryShape));
 }
 
 const staticInstructions = [
@@ -155,6 +288,11 @@ const staticInstructions = [
  * Builds messages with the stable instruction/category prefix first. Dynamic
  * reference examples come next, and the transaction being judged is last so
  * prompt caching can reuse the largest possible prefix between calls.
+ *
+ * Every embedded object is filtered through the field allowlists above, so a
+ * host that starts storing another transaction field cannot grow this request.
+ * It throws when a required field is absent or mis-typed, which the caller
+ * surfaces as a failed plugin rather than a silently thinner prompt.
  */
 export function buildLlmJudgeMessages(
   categories: readonly CategorizationCategory[],
@@ -170,8 +308,12 @@ export function buildLlmJudgeMessages(
   const referencePrompt =
     references.length === 0
       ? 'No reference transactions were retrieved.'
-      : `Reference transactions, grouped by their known category:\n${stableJson(references)}`;
-  const transactionPrompt = `Transaction to categorize:\n${stableJson(transaction)}`;
+      : `Reference transactions, grouped by their known category:\n${stableJson(
+          projectFieldsList('reference', references, referenceShape),
+        )}`;
+  const transactionPrompt = `Transaction to categorize:\n${stableJson(
+    projectFields('transaction', transaction, transactionShape),
+  )}`;
 
   const messages = [
     {
