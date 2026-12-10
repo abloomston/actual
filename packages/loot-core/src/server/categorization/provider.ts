@@ -8,17 +8,15 @@ import {
 } from '#server/transactions/categorization-plugins';
 
 import { getCategorizationCategories } from './categories';
-import { createEmbeddingPlugin, EMBEDDING_VERSION } from './embedding';
+import { createEmbeddingPlugin } from './embedding';
+import type { EmbeddingCategorizationPlugin } from './embedding';
 import { createEmbeddingLlmJudgePlugin } from './embedding-llm-judge';
 import {
-  getTransactionEmbeddingContentHash,
-  serializeTransactionForEmbedding,
-} from './embedding-serialize';
+  getEmbeddingVectorSpace,
+  rebuildEmbeddingIndex,
+} from './embedding-reindex';
 import { createLlmJudgePlugin } from './llm-judge';
-import {
-  createOpenRouterBasePlugin,
-  OPENROUTER_ZDR_PROVIDER_PREFERENCES,
-} from './openrouter-protocol';
+import { createOpenRouterBasePlugin } from './openrouter-protocol';
 import type {
   OpenRouterChatResponse,
   OpenRouterEmbeddingResponse,
@@ -115,19 +113,13 @@ let pendingEnsure: Promise<boolean> | null = null;
 let lastSkipReason: string | null = null;
 
 /**
- * Budgets already offered to the server's index in this session.
+ * Budgets whose server-held index this session has already rebuilt.
  *
- * Keyed by budget and embedding model: a different model is a different vector
- * space, and the server cannot tell a budget that has never been embedded from
- * one whose index it has just lost.
+ * Keyed by budget and vector space (model and prompt version): a different space
+ * needs its own pass, and without the marker every call that re-checks the
+ * registration would offer the budget's whole history again.
  */
-const primedBudgets = new Set<string>();
-
-/** How much of a budget's history is offered to an empty index. */
-const PRIME_CAP = 500;
-
-/** Transactions embedded per round trip while backfilling. */
-const PRIME_CHUNK = 25;
+const rebuiltBudgets = new Set<string>();
 
 function getCurrentBudgetId(): string | null {
   const prefs = getPrefs();
@@ -224,7 +216,10 @@ async function buildCategorizationStack(): Promise<boolean> {
       base,
       budgetKey: budgetId,
       embeddingModel: settings.embeddingModel,
-      vectorStore: createServerEmbeddingVectorStore({ budgetKey: budgetId }),
+      vectorStore: createServerEmbeddingVectorStore({
+        budgetKey: budgetId,
+        embeddingModel: settings.embeddingModel,
+      }),
     });
 
     const judge = createLlmJudgePlugin({
@@ -259,7 +254,7 @@ async function buildCategorizationStack(): Promise<boolean> {
       temperature: settings.temperature ?? null,
     });
 
-    void primeEmbeddingIndex(budgetId, settings);
+    void rebuildServerEmbeddingIndex(embedding, budgetId, settings);
     return true;
   } catch (error) {
     logger.warn('[categorization] failed to register the plugin', error);
@@ -269,74 +264,52 @@ async function buildCategorizationStack(): Promise<boolean> {
 }
 
 /**
- * Offer a budget's labeled history to a server whose index for it is empty.
+ * Bring the index this server holds for a budget up to the current vector space.
  *
  * On a desktop the index fills up as transactions are written, and the same is
  * true here — but a server that only just started serving categorization has
  * nothing to retrieve from, and a budget with years of history would be judged on
- * its category names alone until something changed. So the most recent labeled
- * transactions are embedded once, in the background, per budget and model.
+ * its category names alone until something changed. So the most recent labelled
+ * transactions are embedded once, in the background, per budget and vector space.
+ *
+ * The same pass is what a prompt change triggers: the server reports how many of
+ * its vectors came from an older prompt or a different model, those are dropped,
+ * and the history is embedded again from the current text.
  */
-async function primeEmbeddingIndex(
+async function rebuildServerEmbeddingIndex(
+  embedding: EmbeddingCategorizationPlugin,
   budgetId: string,
   settings: LlmCategorizationSettings,
 ): Promise<void> {
-  const marker = `${budgetId}:${settings.embeddingModel}`;
-  if (primedBudgets.has(marker)) {
+  const marker = `${budgetId}:${getEmbeddingVectorSpace(settings.embeddingModel)}`;
+  if (rebuiltBudgets.has(marker)) {
     return;
   }
-  primedBudgets.add(marker);
+  rebuiltBudgets.add(marker);
 
   try {
-    const store = createServerEmbeddingVectorStore({ budgetKey: budgetId });
-    if (((await store.stats?.())?.count ?? 0) > 0) {
-      return;
-    }
-
-    const labeled = (await getCategorizedTransactions()).slice(0, PRIME_CAP);
-    for (let i = 0; i < labeled.length; i += PRIME_CHUNK) {
-      const chunk = labeled.slice(i, i + PRIME_CHUNK);
-      await Promise.all(
-        chunk.map(async transaction => {
-          if (!transaction.category) {
-            return;
-          }
-          const response =
-            await requestServerCategorization<OpenRouterEmbeddingResponse>(
-              'embeddings',
-              {
-                request: {
-                  model: settings.embeddingModel,
-                  input: serializeTransactionForEmbedding(transaction),
-                  provider: OPENROUTER_ZDR_PROVIDER_PREFERENCES,
-                },
-              },
-            );
-          const vector = response?.data?.[0]?.embedding;
-          if (!vector || vector.length === 0) {
-            return;
-          }
-          await store.upsert({
-            id: transaction.id,
-            vector,
-            metadata: {
-              budgetKey: budgetId,
-              category: transaction.category,
-              contentHash: getTransactionEmbeddingContentHash(transaction),
-              embeddingModel: settings.embeddingModel,
-              embeddingVersion: String(EMBEDDING_VERSION),
-              transactionId: transaction.id,
-              transactionJson: '',
-            },
-          });
-        }),
-      );
+    const result = await rebuildEmbeddingIndex({
+      plugin: embedding,
+      // A budget switched mid-rebuild would otherwise have its transactions
+      // written into the previous budget's index.
+      transactions: () =>
+        getCurrentBudgetId() === budgetId ? getCategorizedTransactions() : [],
+    });
+    if (result.status !== 'current') {
+      logger.info('[categorization] embedding index rebuilt', {
+        budgetId,
+        vectorSpace: getEmbeddingVectorSpace(settings.embeddingModel),
+        ...result,
+      });
     }
   } catch (error) {
-    // Backfilling is an optimization: a budget that could not be primed still
-    // categorizes, and tries again the next time it is opened.
-    primedBudgets.delete(marker);
-    logger.warn('[categorization] could not prime the embedding index', error);
+    // Rebuilding is an optimization: a budget whose index could not be rebuilt
+    // still categorizes what it can, and tries again the next time it is opened.
+    rebuiltBudgets.delete(marker);
+    logger.warn(
+      '[categorization] could not rebuild the embedding index',
+      error,
+    );
   }
 }
 
@@ -370,5 +343,5 @@ export const unregisterLlmCategorizationPlugin: UnregisterLlmCategorizationPlugi
     // The next budget may live on a different server, and a server that stopped
     // serving categorization should be noticed rather than cached forever.
     resetServerCategorizationStatus();
-    primedBudgets.clear();
+    rebuiltBudgets.clear();
   };

@@ -5,11 +5,14 @@ import { logger } from '#platform/server/log';
 import { getPrefs } from '#server/prefs';
 import {
   getCategorizationPlugins,
+  getCategorizedTransactions,
   registerCategorizationPlugin,
   unregisterCategorizationPlugin,
 } from '#server/transactions/categorization-plugins';
 
 import { getCategorizationCategories } from './categories';
+import type { EmbeddingCategorizationPlugin } from './embedding';
+import { rebuildEmbeddingIndex } from './embedding-reindex';
 import type {
   EnsureLlmCategorizationPlugin,
   GetLlmCategorizationStatus,
@@ -179,6 +182,7 @@ async function buildCategorizationStack(): Promise<boolean> {
       // The index lives next to the budget, on the machine that owns it.
       vectorStore: createVectraEmbeddingVectorStore(
         getEmbeddingIndexPath(budgetId),
+        { embeddingModel: settings.embeddingModel },
       ),
     });
     const judge = createLlmJudgePlugin({
@@ -210,10 +214,48 @@ async function buildCategorizationStack(): Promise<boolean> {
       maxTokens: settings.maxTokens,
       temperature: settings.temperature ?? null,
     });
+
+    void rebuildDesktopEmbeddingIndex(embedding, budgetId);
     return true;
   } catch (error) {
     logger.warn('[categorization] failed to register the plugin', error);
     return false;
+  }
+}
+
+/**
+ * Bring the index this machine holds for a budget up to the current vector space.
+ *
+ * A desktop index fills as the user edits transactions, so a budget whose index
+ * was built by the current prompt needs nothing here. One built by an older
+ * prompt — or by a different embedding model — holds vectors a query can never
+ * return, and the budget's own labelled history is the only thing that can
+ * rebuild them. This runs in the background because that is a few hundred
+ * embedding calls and opening a budget must not wait on them.
+ */
+async function rebuildDesktopEmbeddingIndex(
+  embedding: EmbeddingCategorizationPlugin,
+  budgetId: string,
+): Promise<void> {
+  try {
+    const result = await rebuildEmbeddingIndex({
+      plugin: embedding,
+      // A budget switched mid-rebuild would otherwise have its transactions
+      // written into the previous budget's index.
+      transactions: () =>
+        getCurrentBudgetId() === budgetId ? getCategorizedTransactions() : [],
+    });
+    if (result.status !== 'current') {
+      logger.info('[categorization] embedding index rebuilt', {
+        budgetId,
+        ...result,
+      });
+    }
+  } catch (error) {
+    logger.warn(
+      '[categorization] could not rebuild the embedding index',
+      error,
+    );
   }
 }
 

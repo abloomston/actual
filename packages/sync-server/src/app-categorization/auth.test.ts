@@ -39,6 +39,9 @@ const ROUTES = [
   '/embeddings',
   '/index/query',
   '/index/upsert',
+  // Destructive, so it is the one route here that must not be reachable without a
+  // session: an anonymous reset would throw away a budget's whole index.
+  '/index/reset',
 ];
 
 describe('categorization endpoints require a session', () => {

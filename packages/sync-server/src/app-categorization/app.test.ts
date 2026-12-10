@@ -353,7 +353,98 @@ describe('categorization endpoints', () => {
       const state = await request(app)
         .post('/index/state')
         .send({ budgetKey: 'budget-1' });
-      expect(state.body.data).toEqual({ count: 1 });
+      expect(state.body.data).toEqual({ count: 1, stale: 0 });
+    });
+
+    it('says which of its vectors a client can no longer retrieve', async () => {
+      await request(app)
+        .post('/index/upsert')
+        .send({
+          budgetKey: 'budget-1',
+          items: [
+            item({ id: 'old-prompt', embeddingVersion: '2' }),
+            item({
+              id: 'other-model',
+              embeddingVersion: '3',
+              embeddingModel: 'openai/text-embedding-3-large',
+            }),
+            item({ id: 'current', embeddingVersion: '3' }),
+          ],
+        });
+
+      // A client on version 3 with the small model asks, and the two vectors its
+      // queries can never return are the ones it is told about: one written by an
+      // older prompt, one by a different model.
+      const asked = await request(app).post('/index/state').send({
+        budgetKey: 'budget-1',
+        embeddingVersion: '3',
+        embeddingModel: 'openai/text-embedding-3-small',
+      });
+      expect(asked.body.data).toEqual({
+        count: 3,
+        stale: 2,
+        embeddingVersion: '3',
+        embeddingModel: 'openai/text-embedding-3-small',
+      });
+
+      const same = await request(app)
+        .post('/index/state')
+        .send({ budgetKey: 'budget-1', embeddingVersion: '2' });
+      // Only the version was named, so only the version is judged: both of the
+      // version 3 vectors count as left over, whichever model made them.
+      expect(same.body.data).toEqual({
+        count: 3,
+        stale: 2,
+        embeddingVersion: '2',
+      });
+
+      // A client that says nothing gets no opinion, rather than an index that
+      // looks empty to it.
+      const unasked = await request(app)
+        .post('/index/state')
+        .send({ budgetKey: 'budget-1' });
+      expect(unasked.body.data).toEqual({ count: 3, stale: 0 });
+    });
+
+    it("throws away a budget's whole index when it is asked to", async () => {
+      await request(app)
+        .post('/index/upsert')
+        .send({
+          budgetKey: 'budget-1',
+          items: [item(), item({ id: 'tx-2' })],
+        });
+      await request(app)
+        .post('/index/upsert')
+        .send({
+          budgetKey: 'budget-2',
+          items: [item({ budgetKey: 'budget-2' })],
+        });
+
+      const reset = await request(app)
+        .post('/index/reset')
+        .send({ budgetKey: 'budget-1' });
+      expect(reset.body.data).toEqual({ removed: 2 });
+
+      const state = await request(app)
+        .post('/index/state')
+        .send({ budgetKey: 'budget-1' });
+      expect(state.body.data).toEqual({ count: 0, stale: 0 });
+
+      // Only this budget's index went, and it went from the disk as well as from
+      // memory: the document belongs to the vectors the client is about to send.
+      const other = await request(app)
+        .post('/index/query')
+        .send({ budgetKey: 'budget-2', vector: [1, 0, 0], filters: [{}] });
+      expect(other.body.data.results[0]).toHaveLength(1);
+
+      flushAll();
+      await request(app).post('/index/reset').send({ budgetKey: 'budget-2' });
+      expect(indexFiles()).toEqual([]);
+
+      const empty = await request(app)
+        .post('/index/reset')
+        .send({ budgetKey: 'budget-2' });
+      expect(empty.body.data).toEqual({ removed: 0 });
     });
 
     it('drops transactions the budget deleted', async () => {
@@ -370,6 +461,11 @@ describe('categorization endpoints', () => {
         .post('/index/state')
         .send({ budgetKey: 'budget-1' });
       expect(state.body.data.count).toBe(0);
+    });
+
+    it('refuses to answer for a budget it cannot name', async () => {
+      const res = await request(app).post('/index/reset').send({});
+      expect(res.status).toBe(400);
     });
 
     it('refuses a filter it cannot answer exactly', async () => {

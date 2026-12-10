@@ -23,9 +23,15 @@ export {
 
 export const DEFAULT_OPENROUTER_EMBEDDING_MODEL =
   'openai/text-embedding-3-small';
-// Increment when the embedding provider/model changes so old vector spaces
-// cannot be compared with the current vectors.
-export const EMBEDDING_VERSION = 2;
+// Increment when the embedding provider/model changes, or when the fields
+// `serializeTransactionForEmbedding` turns into text change. Both make the
+// vectors already on file incomparable with the ones retrieval asks for, and this
+// number is what a store keeps them apart by: every vector records the version
+// that produced it, a query only ever sees the current one, and
+// `rebuildEmbeddingIndex` drops what does not match and embeds the budget's
+// history again. Bumping it without a rebuild would leave an existing budget
+// with an index that answers nothing.
+export const EMBEDDING_VERSION = 3;
 
 export type EmbeddingMetadata = {
   budgetKey: string;
@@ -46,6 +52,20 @@ export type EmbeddingVectorStoreItem = {
 export type EmbeddingVectorStoreResult = {
   item: EmbeddingVectorStoreItem;
   score: number;
+};
+
+/** What a host knows about the vectors it holds for one budget. */
+export type EmbeddingVectorStoreStats = {
+  /** Vectors on file, of any vintage. */
+  count: number;
+  /**
+   * How many of them came from a different prompt version or embedding model,
+   * and so can never be returned by a query.
+   *
+   * Optional: a host that keeps each vector space in a location of its own has no
+   * stale vectors to count, and reports nothing.
+   */
+  stale?: number;
 };
 
 /**
@@ -80,13 +100,25 @@ export type EmbeddingVectorStore = {
     filters: readonly (MetadataFilter | undefined)[],
   ): Promise<EmbeddingVectorStoreResult[][]>;
   /**
-   * How many embedded transactions the store holds.
+   * How many embedded transactions the store holds, and how many of those are
+   * still usable.
    *
    * Optional: a host that runs the stack for a budget it did not embed — a browser
    * asking its server — uses it to tell a budget that has never been embedded from
-   * one whose index is simply up to date.
+   * one whose index is simply up to date, and `rebuildEmbeddingIndex` uses
+   * `stale` to tell an index built by the current prompt from one built by an
+   * older one.
    */
-  stats?(): Promise<{ count: number }>;
+  stats?(): Promise<EmbeddingVectorStoreStats>;
+  /**
+   * Throw away every vector this store holds for the budget.
+   *
+   * Optional, and only ever called on an index `stats` reported stale: what is
+   * stored is derived data, re-derivable from the budget that produced it, so
+   * dropping it is how a prompt change takes effect instead of lingering as
+   * unreachable rows. A store without it is rebuilt in place, item by item.
+   */
+  reset?(): Promise<void>;
 };
 
 export type CategorizationCategory = {
