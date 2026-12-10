@@ -7,6 +7,7 @@ import {
 } from '#util/middlewares';
 
 import {
+  clear,
   namespaceOf,
   readFilter,
   remove,
@@ -252,14 +253,54 @@ app.post('/index/query', (req, res) => {
   });
 });
 
-/** How much a budget's index holds; the client uses it to decide whether to send. */
+/**
+ * How much a budget's index holds, and how much of it the client can still use.
+ *
+ * A client that says what it embeds with — model and prompt version — gets back how
+ * many vectors came from anything else. Those are invisible to every query it can
+ * make, so the count is how a client tells an index that is up to date from one a
+ * change left behind.
+ */
 app.post('/index/state', (req, res) => {
   const namespace = namespaceOfRequest(req, res);
   if (!namespace) {
     res.status(400).send({ status: 'error', reason: 'invalid-budget-key' });
     return;
   }
-  res.send({ status: 'ok', data: state(namespace) });
+
+  const body = req.body as {
+    embeddingVersion?: unknown;
+    embeddingModel?: unknown;
+  };
+  const current = {
+    ...(typeof body.embeddingVersion === 'string' && body.embeddingVersion
+      ? { embeddingVersion: body.embeddingVersion.slice(0, 100) }
+      : {}),
+    ...(typeof body.embeddingModel === 'string' && body.embeddingModel
+      ? { embeddingModel: body.embeddingModel.slice(0, 200) }
+      : {}),
+  };
+
+  res.send({ status: 'ok', data: state(namespace, current) });
+});
+
+/**
+ * Drop everything a budget's index held.
+ *
+ * The index is derived data — vectors and the labels they were embedded with,
+ * never transaction contents — and a client whose prompt or model changed cannot
+ * repair old vectors, only replace them. This is the half of that it cannot do by
+ * re-sending: the transactions a budget no longer labels have nothing left to
+ * re-embed them from.
+ */
+app.post('/index/reset', (req, res) => {
+  const namespace = namespaceOfRequest(req, res);
+  if (!namespace) {
+    res.status(400).send({ status: 'error', reason: 'invalid-budget-key' });
+    return;
+  }
+
+  res.send({ status: 'ok', data: { removed: clear(namespace) } });
 });
 
 function respond(res: Response, error: unknown): void {

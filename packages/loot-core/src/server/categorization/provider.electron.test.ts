@@ -5,6 +5,8 @@ import {
   ensureLlmCategorizationPlugin,
   unregisterLlmCategorizationPlugin,
 } from '#server/categorization/provider';
+import * as db from '#server/db';
+import { loadMappings } from '#server/db/mappings';
 import {
   clearCategorizationPlugins,
   getCategorizationPlugins,
@@ -26,12 +28,23 @@ const PLUGIN_ID = 'actual-default-embedding-llm-judge';
 const state = vi.hoisted(() => ({
   budgetId: 'budget-1' as string | null,
   log: vi.fn(),
-  createVectraEmbeddingVectorStore: vi.fn((folderPath: string) => ({
-    folderPath,
-    ensure: vi.fn(),
-    upsert: vi.fn(),
-    delete: vi.fn(),
-    query: vi.fn(async () => []),
+  createVectraEmbeddingVectorStore: vi.fn(
+    (folderPath: string, options: { embeddingModel?: string } = {}) => ({
+      folderPath,
+      embeddingModel: options.embeddingModel,
+      ensure: vi.fn(),
+      upsert: vi.fn(),
+      delete: vi.fn(),
+      query: vi.fn(async () => []),
+      stats: vi.fn(async () => ({ count: 1, stale: 0 })),
+      reset: vi.fn(),
+    }),
+  ),
+  rebuildEmbeddingIndex: vi.fn(async (_options: unknown) => ({
+    status: 'current',
+    indexed: 0,
+    failed: 0,
+    discarded: 0,
   })),
   createOpenRouterLogger: vi.fn(() => ({ log: state.log })),
   createOpenRouterPlugin: vi.fn((options: { id?: string } = {}) => ({
@@ -88,6 +101,11 @@ vi.mock('./vector-store-vectra', () => ({
   createVectraEmbeddingVectorStore: state.createVectraEmbeddingVectorStore,
 }));
 
+vi.mock('./embedding-reindex', () => ({
+  rebuildEmbeddingIndex: state.rebuildEmbeddingIndex,
+  getEmbeddingVectorSpace: (embeddingModel: string) => `${embeddingModel}@v3`,
+}));
+
 vi.mock('./index', () => ({
   createOpenRouterLogger: state.createOpenRouterLogger,
   createOpenRouterPlugin: state.createOpenRouterPlugin,
@@ -109,12 +127,14 @@ describe('server-side LLM categorization provider', () => {
     return getCategorizationPlugins().map(plugin => plugin.id);
   }
 
-  beforeEach(() => {
+  beforeEach(async () => {
     vi.clearAllMocks();
     storage.clear();
     state.budgetId = 'budget-1';
     process.env.ACTUAL__OPENROUTER_API_KEY = 'sk-or-test';
     process.env.ACTUAL_DATA_DIR = '/tmp/actual-test-data';
+    await global.emptyDatabase()();
+    await loadMappings();
 
     vi.mocked(asyncStorage.setItem).mockImplementation(async (key, value) => {
       storage.set(key, value);
@@ -165,9 +185,12 @@ describe('server-side LLM categorization provider', () => {
       }),
     );
     // The index lives next to the budget, one folder per budget, so switching
-    // budgets cannot mix vector spaces.
+    // budgets cannot mix vector spaces. The model goes to the store because a
+    // different one is a different vector space, and the store is what has to say
+    // which of its vectors are left over from it.
     expect(state.createVectraEmbeddingVectorStore).toHaveBeenCalledWith(
       `/tmp/actual-test-data/${EMBEDDING_INDEX_DIRNAME}/budget-1`,
+      { embeddingModel: DEFAULT_OPENROUTER_EMBEDDING_MODEL },
     );
     expect(state.createLlmJudgePlugin).toHaveBeenCalledWith(
       expect.objectContaining({ llmModel: DEFAULT_LLM_JUDGE_MODEL }),
@@ -188,6 +211,7 @@ describe('server-side LLM categorization provider', () => {
     );
     expect(state.createVectraEmbeddingVectorStore).toHaveBeenLastCalledWith(
       `/tmp/actual-test-data/${EMBEDDING_INDEX_DIRNAME}/budget-2`,
+      { embeddingModel: DEFAULT_OPENROUTER_EMBEDDING_MODEL },
     );
     expect(registeredPlugins()).toEqual([PLUGIN_ID]);
   });
@@ -305,6 +329,42 @@ describe('server-side LLM categorization provider', () => {
 
     expect(registeredPlugins()).toEqual([]);
     expect(state.createOpenRouterPlugin).not.toHaveBeenCalled();
+  });
+
+  it("rebuilds the budget's embedding index after registering the stack", async () => {
+    await ensureLlmCategorizationPlugin();
+
+    expect(state.rebuildEmbeddingIndex).toHaveBeenCalledTimes(1);
+    const options = state.rebuildEmbeddingIndex.mock.calls[0][0] as {
+      plugin: { id: string };
+      transactions: () => unknown[] | Promise<unknown[]>;
+    };
+    expect(options.plugin.id).toBe(`${PLUGIN_ID}-base-embeddings`);
+
+    await db.insertAccount({ id: 'checking', name: 'Checking' });
+    await db.insertCategoryGroup({ id: 'group', name: 'Expenses' });
+    await db.insertCategory({
+      id: 'groceries',
+      name: 'Groceries',
+      cat_group: 'group',
+    });
+    await db.insertTransaction({
+      id: 'tx-1',
+      account: 'checking',
+      date: '2026-01-01',
+      amount: -100,
+      category: 'groceries',
+    });
+
+    // The budget's own labelled history is what the index is rebuilt from.
+    await expect(options.transactions()).resolves.toMatchObject([
+      { id: 'tx-1' },
+    ]);
+
+    // And a budget switched mid-rebuild stops the old pass reading the new
+    // budget's history into the previous budget's index.
+    state.budgetId = 'budget-2';
+    await expect(Promise.resolve(options.transactions())).resolves.toEqual([]);
   });
 
   it('drops the registration when the budget closes', async () => {

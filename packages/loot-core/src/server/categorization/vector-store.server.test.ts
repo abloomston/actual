@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import * as db from '#server/db';
 import { loadMappings } from '#server/db/mappings';
 
+import { EMBEDDING_VERSION } from './embedding';
 import { createServerEmbeddingVectorStore } from './vector-store.server';
 
 const requestServerCategorization = vi.hoisted(() => vi.fn());
@@ -26,7 +27,10 @@ function transaction(overrides: Record<string, unknown> = {}) {
 }
 
 describe('the server-held embedding index', () => {
-  const store = createServerEmbeddingVectorStore({ budgetKey: 'budget-1' });
+  const store = createServerEmbeddingVectorStore({
+    budgetKey: 'budget-1',
+    embeddingModel: 'openai/text-embedding-3-small',
+  });
 
   beforeEach(async () => {
     requestServerCategorization.mockReset();
@@ -79,12 +83,47 @@ describe('the server-held embedding index', () => {
     });
   });
 
-  it('reports how much the server holds', async () => {
-    requestServerCategorization.mockResolvedValue({ count: 12 });
+  it('reports how much the server holds, and how much a query can use', async () => {
+    requestServerCategorization.mockResolvedValue({ count: 12, stale: 3 });
 
-    await expect(store.stats?.()).resolves.toEqual({ count: 12 });
+    await expect(store.stats?.()).resolves.toEqual({ count: 12, stale: 3 });
+    // The server is told what this client embeds with, because only the client
+    // knows: the vectors on file are compared against it to say what is left over
+    // from an older prompt or a different model.
     expect(requestServerCategorization).toHaveBeenCalledWith('index/state', {
       budgetKey: 'budget-1',
+      embeddingVersion: String(EMBEDDING_VERSION),
+      embeddingModel: 'openai/text-embedding-3-small',
+    });
+  });
+
+  it('trusts a server too old to answer with nothing stale', async () => {
+    requestServerCategorization.mockResolvedValue({ count: 12 });
+
+    await expect(store.stats?.()).resolves.toEqual({ count: 12, stale: 0 });
+  });
+
+  it("throws the budget's vectors away when asked", async () => {
+    await store.reset?.();
+
+    expect(requestServerCategorization).toHaveBeenCalledWith('index/reset', {
+      budgetKey: 'budget-1',
+    });
+  });
+
+  it('asks no version question when the host did not name a model', async () => {
+    const unmodelled = createServerEmbeddingVectorStore({
+      budgetKey: 'budget-1',
+    });
+    requestServerCategorization.mockResolvedValue({ count: 1 });
+
+    await expect(unmodelled.stats?.()).resolves.toEqual({
+      count: 1,
+      stale: 0,
+    });
+    expect(requestServerCategorization).toHaveBeenCalledWith('index/state', {
+      budgetKey: 'budget-1',
+      embeddingVersion: String(EMBEDDING_VERSION),
     });
   });
 

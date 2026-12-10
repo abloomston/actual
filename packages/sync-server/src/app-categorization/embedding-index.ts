@@ -4,6 +4,7 @@ import {
   mkdirSync,
   readFileSync,
   renameSync,
+  rmSync,
   writeFileSync,
 } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -43,6 +44,20 @@ const FLUSH_DELAY_MS = 2000;
 
 /** Longest vector accepted, as a guard on what a client can make us store. */
 const MAX_VECTOR_DIMENSIONS = 8192;
+
+/**
+ * Which vector space an index is asked about.
+ *
+ * The server does not know what a client is configured with — the model and the
+ * prompt version are the client's — so a client that wants to know how much of an
+ * index it can still use says what it currently embeds with.
+ */
+export type IndexStateRequest = {
+  embeddingVersion?: string;
+  embeddingModel?: string;
+};
+
+export type IndexState = { count: number; stale: number } & IndexStateRequest;
 
 export type IndexFilterFields = {
   budgetKey?: string;
@@ -169,6 +184,43 @@ class Index {
   get(id: string): IndexedItem | undefined {
     const item = this.items.get(id);
     return item ? toItem(item) : undefined;
+  }
+
+  /**
+   * How many vectors came from a different prompt version or embedding model.
+   *
+   * Those can never be returned by a query — every filter carries the current
+   * version — so they are the index's junk, and the number a client rebuilds on.
+   */
+  staleCount(current: IndexStateRequest): number {
+    if (!current.embeddingVersion && !current.embeddingModel) {
+      return 0;
+    }
+    let stale = 0;
+    for (const item of this.items.values()) {
+      if (
+        (current.embeddingVersion && item.e !== current.embeddingVersion) ||
+        (current.embeddingModel && item.m !== current.embeddingModel)
+      ) {
+        stale++;
+      }
+    }
+    return stale;
+  }
+
+  /**
+   * Forget everything, without writing the emptied document back.
+   *
+   * Used when the file itself is going away: a pending flush of a dropped index
+   * would otherwise resurrect it.
+   */
+  discard(): void {
+    if (this.timer) {
+      clearTimeout(this.timer);
+      this.timer = null;
+    }
+    this.dirty = false;
+    this.items.clear();
   }
 
   /** Store a vector; false when nothing was written because it had not changed. */
@@ -442,8 +494,36 @@ function search(
   return openIndex(namespace).search(vector, filters, topK);
 }
 
-function state(namespace: string): { count: number } {
-  return { count: openIndex(namespace).count };
+function state(namespace: string, current: IndexStateRequest = {}): IndexState {
+  const index = openIndex(namespace);
+  return {
+    count: index.count,
+    stale: index.staleCount(current),
+    ...current,
+  };
+}
+
+/**
+ * Throw away everything a budget's index held.
+ *
+ * What is stored is derived data — vectors plus the labels they were embedded
+ * with, never transaction contents — and a client that changed what it embeds has
+ * no way to repair the old ones, so it drops them and re-embeds from the budget.
+ * Returns how many vectors went.
+ */
+function clear(namespace: string): number {
+  const index = openIndex(namespace);
+  const removed = index.count;
+
+  index.discard();
+  open.delete(namespace);
+
+  const path = pathOf(namespace);
+  if (existsSync(path)) {
+    rmSync(path, { force: true });
+  }
+
+  return removed;
 }
 
 /** Write every open index; tests and shutdown use this. */
@@ -461,6 +541,7 @@ function resetIndexes(): void {
 
 export {
   INDEX_DIRNAME,
+  clear,
   flushAll,
   namespaceOf,
   readFilter,

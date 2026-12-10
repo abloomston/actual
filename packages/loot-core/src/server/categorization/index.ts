@@ -19,7 +19,14 @@ export {
   type EmbeddingVectorStore,
   type EmbeddingVectorStoreItem,
   type EmbeddingVectorStoreResult,
+  type EmbeddingVectorStoreStats,
 } from './embedding';
+export {
+  getEmbeddingVectorSpace,
+  rebuildEmbeddingIndex,
+  type EmbeddingIndexRebuild,
+  type RebuildEmbeddingIndexOptions,
+} from './embedding-reindex';
 export {
   buildLlmJudgeMessages,
   createLlmJudgePlugin,
@@ -34,6 +41,7 @@ export {
 export {
   createVectraEmbeddingVectorStore,
   DEFAULT_EMBEDDING_INDEX_PATH,
+  type VectraEmbeddingVectorStoreOptions,
 } from './vector-store-vectra';
 export {
   createOpenRouterBasePlugin,

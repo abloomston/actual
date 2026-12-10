@@ -36,12 +36,20 @@ type WireMatch = {
 export type ServerEmbeddingVectorStoreOptions = {
   /** Identifies this budget's index on the server. */
   budgetKey: string;
+  /**
+   * The embedding model this budget is configured with.
+   *
+   * A different model is a different vector space, so the server is asked how many
+   * of its vectors match the current model as well as the current prompt.
+   */
+  embeddingModel?: string;
 };
 
 export function createServerEmbeddingVectorStore(
   options: ServerEmbeddingVectorStoreOptions,
 ): EmbeddingVectorStore {
   const budgetKey = options.budgetKey;
+  const embeddingModel = options.embeddingModel;
 
   async function queryBatch(
     vector: number[],
@@ -122,13 +130,31 @@ export function createServerEmbeddingVectorStore(
 
     queryBatch,
 
-    /** How much the server holds for this budget; decides whether to backfill. */
+    /**
+     * How much the server holds for this budget, and how much of it is unusable;
+     * decides whether to rebuild.
+     */
     async stats() {
-      const data = await requestServerCategorization<{ count?: number }>(
-        'index/state',
-        { budgetKey },
-      );
-      return { count: typeof data?.count === 'number' ? data.count : 0 };
+      const data = await requestServerCategorization<{
+        count?: number;
+        stale?: number;
+      }>('index/state', {
+        budgetKey,
+        embeddingVersion: String(EMBEDDING_VERSION),
+        ...(embeddingModel === undefined ? {} : { embeddingModel }),
+      });
+      return {
+        count: typeof data?.count === 'number' ? data.count : 0,
+        // A server too old to answer the question reports nothing stale, which
+        // leaves the index as it is: retrieval still filters versions, so it can
+        // return too few examples but never a vector from another space.
+        stale: typeof data?.stale === 'number' ? data.stale : 0,
+      };
+    },
+
+    /** Throw the budget's vectors away; the rebuild re-embeds them from the budget. */
+    async reset() {
+      await requestServerCategorization('index/reset', { budgetKey });
     },
   };
 }
