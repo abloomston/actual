@@ -20,6 +20,7 @@ import {
   hasApiKey,
   OpenRouterError,
 } from './openrouter';
+import { RateLimitedError } from './rate-limit';
 import {
   createRelayLimiter,
   errorResponse,
@@ -263,8 +264,20 @@ app.post('/index/state', (req, res) => {
 });
 
 function respond(res: Response, error: unknown): void {
+  const retryAfterMs =
+    error instanceof OpenRouterError || error instanceof RateLimitedError
+      ? error.retryAfterMs
+      : null;
+  if (retryAfterMs !== null && retryAfterMs > 0) {
+    // Rounded up to the whole second the header counts in. A caller that asked
+    // for one transaction of an index run is about to ask for the next twenty,
+    // and this is the only way the server can tell it to stop.
+    res.set('Retry-After', String(Math.ceil(retryAfterMs / 1000)));
+  }
   if (error instanceof OpenRouterError) {
     console.log('Categorization request failed:', error.message);
+  } else if (error instanceof RateLimitedError) {
+    console.log('Categorization request refused:', error.message);
   }
   res.status(statusOf(error)).send(errorResponse(error));
 }

@@ -1,6 +1,11 @@
+import { createHash } from 'node:crypto';
+
 import { OpenRouter } from '@openrouter/sdk';
 import type { ChatResult } from '@openrouter/sdk/models';
 import type { CreateEmbeddingsResponseBody } from '@openrouter/sdk/models/operations';
+
+import { createRateLimiter, RateLimitedError, rateLimitOf } from './rate-limit';
+import type { RateLimiter, RateLimiterOptions, RetryInfo } from './rate-limit';
 
 /**
  * The OpenRouter calls the categorization stack makes on a browser's behalf.
@@ -80,11 +85,18 @@ function resetClient(): void {
 
 class OpenRouterError extends Error {
   readonly status: number;
+  /** What the provider asked for, when it rejected us for rate limiting. */
+  readonly retryAfterMs: number | null;
 
-  constructor(message: string, status = 502) {
+  constructor(
+    message: string,
+    status = 502,
+    retryAfterMs: number | null = null,
+  ) {
     super(message);
     this.name = 'OpenRouterError';
     this.status = status;
+    this.retryAfterMs = retryAfterMs;
   }
 }
 
@@ -120,6 +132,7 @@ function toOpenRouterError(error: unknown): OpenRouterError {
   return new OpenRouterError(
     `OpenRouter request failed: ${redact(error)}`,
     status,
+    rateLimitOf(error)?.retryAfterMs ?? null,
   );
 }
 
@@ -222,7 +235,81 @@ async function chatCompletion(request: Record<string, unknown>): Promise<{
 }
 
 /**
+ * The one rate limiter every embedding call passes through.
+ *
+ * The call rate limit belongs to the provider and to this server's key, not to a
+ * connection, so the pace and the cooldown a rejection taught have to be shared
+ * by every budget that asks at the same time.
+ */
+let embeddings: RateLimiter | undefined;
+
+/** The one line a rate-limited call earns, whether it recovers or not. */
+function logRetry(info: RetryInfo): void {
+  console.log(
+    `Categorization embeddings rate limited: retrying attempt ${String(
+      info.attempt + 1,
+    )} of ${String(info.maxAttempts)} in ${String(Math.round(info.waitMs))}ms${
+      info.followedRetryAfter ? ' (provider Retry-After)' : ''
+    }`,
+  );
+}
+
+function embeddingLimiter(): RateLimiter {
+  embeddings ??= createRateLimiter({ onRetry: logRetry });
+  return embeddings;
+}
+
+/**
+ * Drop the shared limiter, so a cooldown or a remembered vector never leaks from
+ * one test into the next. Options install a limiter of the caller's own: a test
+ * that needs a schedule it can watch rather than wait for.
+ */
+function resetEmbeddingLimiter(options?: RateLimiterOptions): void {
+  embeddings = options
+    ? createRateLimiter({ onRetry: logRetry, ...options })
+    : undefined;
+}
+
+/** Only the shapes `validateEmbeddingRequest` admits: two different requests
+ * must not fold onto one key, so anything else contributes nothing. */
+function partOf(value: unknown): string {
+  if (typeof value === 'string') {
+    return value;
+  }
+  return typeof value === 'number' && Number.isFinite(value)
+    ? String(value)
+    : '';
+}
+
+/**
+ * What an embedding request is, minus everything that cannot change the answer.
+ *
+ * Two callers asking for the same text from the same model at the same width want
+ * the same vector, so they cost one upstream call. Hashed, because the text is a
+ * serialized transaction and the key lives in a map: the server keeps no
+ * transaction contents in memory, and a digest says nothing about who asked.
+ */
+function embeddingKeyOf(request: Record<string, unknown>): string {
+  const picked = pick(request, EMBEDDING_FIELDS);
+  return createHash('sha256')
+    .update(
+      [
+        partOf(picked.model),
+        partOf(picked.dimensions),
+        partOf(picked.input),
+      ].join('\u0000'),
+    )
+    .digest('hex');
+}
+
+/**
  * Embedding vectors, in the shape loot-core's transports return.
+ *
+ * A browser embeds a transaction to retrieve its neighbours and embeds the same
+ * text again to index it, so an index run is a burst of these calls — which is
+ * how a per-minute call limit on the provider turns into dozens of failures in
+ * one minute. The limiter turns the burst into a paced stream and rides out the
+ * rejections it does cause.
  *
  * @param request the OpenRouter embedding request the stack built
  */
@@ -236,12 +323,14 @@ async function embed(request: Record<string, unknown>): Promise<{
   }
 
   try {
-    const result = await openRouter.embeddings.generate({
-      requestBody: {
-        ...pick(request, EMBEDDING_FIELDS),
-        provider: { zdr: true },
-      } as never,
-    });
+    const result = await embeddingLimiter().run(embeddingKeyOf(request), () =>
+      openRouter.embeddings.generate({
+        requestBody: {
+          ...pick(request, EMBEDDING_FIELDS),
+          provider: { zdr: true },
+        } as never,
+      }),
+    );
 
     if (!isEmbeddingResult(result)) {
       throw new OpenRouterError(
@@ -264,6 +353,12 @@ async function embed(request: Record<string, unknown>): Promise<{
       model: typeof result.model === 'string' ? result.model : undefined,
     };
   } catch (error) {
+    if (error instanceof RateLimitedError) {
+      // A refusal from this process, not an upstream failure: the request never
+      // left, and the answer the client needs is our own wait, not a rewrite of
+      // what OpenRouter said.
+      throw error;
+    }
     throw toOpenRouterError(error);
   }
 }
@@ -276,4 +371,5 @@ export {
   hasApiKey,
   redact,
   resetClient,
+  resetEmbeddingLimiter,
 };

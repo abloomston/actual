@@ -2,6 +2,7 @@ import type express from 'express';
 import rateLimit from 'express-rate-limit';
 
 import { hasApiKey, OpenRouterError } from './openrouter';
+import { RateLimitedError } from './rate-limit';
 
 /**
  * The server side of LLM categorization for budgets opened in a browser.
@@ -128,6 +129,16 @@ function errorResponse(error: unknown): {
   reason: string;
   message?: string;
 } {
+  if (error instanceof RateLimitedError) {
+    // A different reason from a provider rejection, because the answer came from
+    // this process: the caller is not being told the model refused it, but that
+    // asking again right now cannot help.
+    return {
+      status: 'error',
+      reason: 'rate-limited',
+      message: error.message,
+    };
+  }
   if (error instanceof OpenRouterError) {
     return {
       status: 'error',
@@ -143,6 +154,9 @@ function errorResponse(error: unknown): {
 }
 
 function statusOf(error: unknown): number {
+  if (error instanceof RateLimitedError) {
+    return error.status;
+  }
   return error instanceof OpenRouterError ? error.status : 500;
 }
 
