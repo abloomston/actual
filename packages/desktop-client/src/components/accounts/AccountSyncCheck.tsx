@@ -52,6 +52,11 @@ function useErrorMessage() {
           'The SimpleFIN bridge kept redirecting without answering. This is usually temporary, so please try syncing again in a few minutes.',
         );
 
+      case 'DATE_RANGE_EXCEEDED':
+        return t(
+          'The SimpleFIN bridge refused the date range for this sync. The bridge caps how far back one request can go, so try again with a more recent starting date.',
+        );
+
       case 'TIMED_OUT':
         return t('The request timed out. Please try again later.');
 

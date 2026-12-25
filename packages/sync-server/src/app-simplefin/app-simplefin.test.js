@@ -15,6 +15,25 @@ const SETUP_TOKEN = Buffer.from(
   'https://bridge.example.com/claim/abc',
 ).toString('base64');
 
+// The bridge caps a request's date range at 90 days and this module pages
+// anything longer. Most tests here are about transport failures, so they ask
+// for a range that stays a single request whatever date the suite runs on.
+// The app sends local calendar days, so the tests do too: a date read back from
+// the suite's own clock would be a day off wherever the server is ahead of UTC.
+const localDay = date =>
+  [
+    date.getFullYear(),
+    `${date.getMonth() + 1}`.padStart(2, '0'),
+    `${date.getDate()}`.padStart(2, '0'),
+  ].join('-');
+const DAY_SECONDS = 24 * 60 * 60;
+const daysAgo = days => {
+  const date = new Date();
+  date.setDate(date.getDate() - days);
+  return localDay(date);
+};
+const RECENT_START = daysAgo(30);
+
 const statusResponse = (status, body = '') => ({
   ok: status >= 200 && status < 300,
   status,
@@ -392,7 +411,7 @@ describe('app-simplefin', () => {
 
       const res = await post('/transactions').send({
         accountId: 'account-1',
-        startDate: '2026-07-01',
+        startDate: RECENT_START,
       });
 
       expect(res.body.data.error_code).toBe('INVALID_ACCESS_TOKEN');
@@ -413,7 +432,7 @@ describe('app-simplefin', () => {
 
       const res = await post('/transactions').send({
         accountId: 'account-1',
-        startDate: '2026-07-01',
+        startDate: RECENT_START,
       });
 
       expect(global.fetch).toHaveBeenCalledTimes(LOOP_HOPS_PER_ATTEMPT + 1);
@@ -432,7 +451,7 @@ describe('app-simplefin', () => {
 
       const res = await post('/transactions').send({
         accountId: 'account-1',
-        startDate: '2026-07-01',
+        startDate: RECENT_START,
       });
 
       expect(global.fetch).toHaveBeenCalledTimes(
@@ -450,7 +469,7 @@ describe('app-simplefin', () => {
 
       const res = await post('/transactions').send({
         accountId: 'account-1',
-        startDate: '2026-07-01',
+        startDate: RECENT_START,
       });
 
       expect(res.body.data.error_code).toBe('INVALID_ACCESS_TOKEN');
@@ -569,7 +588,7 @@ describe('app-simplefin', () => {
 
       const res = await post('/transactions').send({
         accountId: 'account-1',
-        startDate: '2026-07-01',
+        startDate: RECENT_START,
       });
 
       expect(res.body.data.error_code).toBe('SERVER_DOWN');
@@ -583,11 +602,342 @@ describe('app-simplefin', () => {
 
       const res = await post('/transactions').send({
         accountId: 'account-1',
-        startDate: '2026-07-01',
+        startDate: RECENT_START,
       });
 
       expect(res.body.data.error_code).toBeUndefined();
       expect(res.body.data.startingBalance).toBe(1234);
+    });
+  });
+
+  // The bridge documents the difference between start-date and end-date as
+  // limited to 90 days at a time and answers a longer request with HTTP 402 and
+  // an empty account list, so a sync whose range ran past the limit (the range
+  // runs to the start of next month) came back with nothing, every time.
+  describe('date range limit', () => {
+    const MAX_RANGE_SECONDS = 90 * DAY_SECONDS;
+
+    // Day-granular assertions on the timestamps the bridge was sent, whatever
+    // timezone the suite runs in.
+    const sentDay = timestamp =>
+      new Date(timestamp * 1000).toISOString().split('T')[0];
+    const today = () => localDay(new Date());
+
+    const windows = () =>
+      global.fetch.mock.calls.map(([url]) => {
+        const params = new URL(url).searchParams;
+        return {
+          start: Number(params.get('start-date')),
+          end: Number(params.get('end-date')),
+        };
+      });
+
+    const bridgeTransaction = (id, daysBack) => ({
+      id,
+      posted: Math.floor(Date.now() / 1000) - daysBack * DAY_SECONDS,
+      amount: '-1.00',
+      payee: `Payee ${id}`,
+      description: `Description ${id}`,
+    });
+
+    const accountPayload = (id, balance, transactions) => ({
+      id,
+      balance,
+      'balance-date': 1767139200,
+      currency: 'USD',
+      transactions,
+      org: { name: 'Example Bank', domain: 'example.com' },
+    });
+
+    const accountsPayload = (accounts, errors = []) =>
+      jsonResponse(200, JSON.stringify({ accounts, errors }));
+
+    const windowPayload = (balance, transactions, errors = []) =>
+      accountsPayload(
+        [accountPayload('account-1', balance, transactions)],
+        errors,
+      );
+
+    // Answers each window of a paged range from its own slot (newest first).
+    // A window already seen gets the same answer again, so a retry cannot be
+    // mistaken for the next page. The last slot repeats.
+    function mockWindowedResponses(...responders) {
+      const ends = [];
+      global.fetch = vi.fn().mockImplementation(url => {
+        const end = Number(new URL(url).searchParams.get('end-date'));
+        if (!ends.includes(end)) {
+          ends.push(end);
+        }
+        const responder =
+          responders[Math.min(ends.indexOf(end), responders.length - 1)];
+        return Promise.resolve(
+          typeof responder === 'function' ? responder() : responder,
+        );
+      });
+    }
+
+    const importedIds = data => data.transactions.all.map(t => t.transactionId);
+
+    beforeEach(() => {
+      secretsService.set(SecretName.simplefin_accessKey, VALID_ACCESS_KEY);
+    });
+
+    it('keeps the request inside the limit by trimming the padding past today', async () => {
+      // The app asks for the last 90 days inclusive, and the module pads the end
+      // to the start of next month: that range is over the limit, so it has to
+      // come back inside it without waiting for a second request.
+      mockWindowedResponses(jsonResponse(200, JSON.stringify(BRIDGE_ACCOUNTS)));
+
+      await post('/transactions').send({
+        accountId: 'account-1',
+        startDate: daysAgo(89),
+      });
+
+      const requested = windows();
+      expect(requested).toHaveLength(1);
+      expect(requested[0].end - requested[0].start).toBeLessThanOrEqual(
+        MAX_RANGE_SECONDS,
+      );
+      // The trim only gives up the padding past today: the lookback the app
+      // asked for stays whole, and the transactions that arrive during the day
+      // are never left behind.
+      expect(requested[0].end - requested[0].start).toBeGreaterThanOrEqual(
+        89 * DAY_SECONDS,
+      );
+      expect(sentDay(requested[0].end) >= today()).toBe(true);
+      expect(logged()).toContain('Capping the SimpleFIN request to 90 days');
+    });
+
+    it('leaves a range that already fits untouched', async () => {
+      mockWindowedResponses(jsonResponse(200, JSON.stringify(BRIDGE_ACCOUNTS)));
+
+      await post('/transactions').send({
+        accountId: 'account-1',
+        startDate: RECENT_START,
+      });
+
+      expect(windows()).toHaveLength(1);
+      expect(logged()).not.toContain('Capping the SimpleFIN request');
+    });
+
+    it('pages a history longer than the limit and merges it back together', async () => {
+      const shared = bridgeTransaction('shared', 100);
+      mockWindowedResponses(
+        windowPayload('99.99', [bridgeTransaction('recent', 5), shared]),
+        windowPayload('12.34', [shared, bridgeTransaction('middle', 150)]),
+        windowPayload('5.00', [bridgeTransaction('oldest', 195)]),
+      );
+
+      const res = await post('/transactions').send({
+        accountId: 'account-1',
+        startDate: daysAgo(200),
+      });
+
+      const requested = windows();
+      // A ~200-day history plus the padding to the start of next month does not
+      // fit in one request, and three windows of 90 days or less cover it.
+      expect(requested.length).toBe(3);
+      for (const window of requested) {
+        expect(window.end - window.start).toBeLessThanOrEqual(
+          MAX_RANGE_SECONDS,
+        );
+      }
+      // Newest first, contiguous, and reaching back to the date the app asked
+      // for instead of silently dropping the oldest part of it.
+      for (let i = 1; i < requested.length; i++) {
+        expect(requested[i].end).toBe(requested[i - 1].start);
+      }
+      const oldest = sentDay(requested[requested.length - 1].start);
+      expect(oldest <= daysAgo(200)).toBe(true);
+      expect(oldest >= daysAgo(201)).toBe(true);
+
+      // Every window's transactions arrive once, and the balance comes from the
+      // newest window that reported the account.
+      expect(importedIds(res.body.data).sort()).toEqual([
+        'middle',
+        'oldest',
+        'recent',
+        'shared',
+      ]);
+      expect(res.body.data.startingBalance).toBe(9999);
+      expect(res.body.data.error_code).toBeUndefined();
+      expect(logged()).toContain('requesting it in 3 windows');
+    });
+
+    it('caps how many requests one sync may page through', async () => {
+      mockWindowedResponses(jsonResponse(200, JSON.stringify(BRIDGE_ACCOUNTS)));
+
+      await post('/transactions').send({
+        accountId: 'account-1',
+        startDate: daysAgo(2000),
+      });
+
+      const requested = windows();
+      expect(requested).toHaveLength(6);
+      for (const window of requested) {
+        expect(window.end - window.start).toBeLessThanOrEqual(
+          MAX_RANGE_SECONDS,
+        );
+      }
+      // The history older than those windows is left for a later sync, and the
+      // log says so instead of failing the sync.
+      expect(
+        sentDay(requested[requested.length - 1].start) > daysAgo(2000),
+      ).toBe(true);
+      expect(logged()).toContain('left for a later sync');
+      expect(logged()).not.toContain('failed with HTTP');
+    });
+
+    it('fails the sync when the newest window fails', async () => {
+      mockWindowedResponses(
+        () => bridgeResponse(524, CLOUDFLARE_524_PAGE),
+        () => jsonResponse(200, JSON.stringify(BRIDGE_ACCOUNTS)),
+      );
+
+      const res = await post('/transactions').send({
+        accountId: 'account-1',
+        startDate: daysAgo(200),
+      });
+
+      expect(res.body.data.error_code).toBe('SERVER_DOWN');
+    });
+
+    it('keeps the newer history when an older window fails', async () => {
+      mockWindowedResponses(
+        () => windowPayload('99.99', [bridgeTransaction('recent', 5)]),
+        () => bridgeResponse(524, CLOUDFLARE_524_PAGE),
+        () => windowPayload('5.00', [bridgeTransaction('oldest', 190)]),
+      );
+
+      const res = await post('/transactions').send({
+        accountId: 'account-1',
+        startDate: daysAgo(200),
+      });
+
+      // The window the sync exists for succeeded, so the round is not failed
+      // over a page of older history that the next sync can try again. Only the
+      // transactions of the window that failed are missing.
+      expect(res.body.data.error_code).toBeUndefined();
+      expect(importedIds(res.body.data)).toEqual(['recent', 'oldest']);
+      expect(logged()).toContain('failed and is skipped');
+    });
+
+    it('merges the bridge errors reported by each window', async () => {
+      const attention = 'Connection to Example Bank may need attention';
+      mockWindowedResponses(
+        () => windowPayload('99.99', [], [attention]),
+        () => windowPayload('12.34', [], [attention, 'Bank is slow today']),
+      );
+
+      const res = await post('/transactions').send({
+        accountId: 'account-1',
+        startDate: daysAgo(200),
+      });
+
+      expect(res.body.data.error_code).toBe('ACCOUNT_NEEDS_ATTENTION');
+      expect(res.body.data.reason).toContain('bridge.simplefin.org');
+    });
+
+    it('serves a batch sync out of the merged windows', async () => {
+      // The scheduled sync is a batch: several accounts in one request, and the
+      // windows are per request, so each account has to be assembled from
+      // whichever windows reported it - and an account only an older window
+      // reported is not missing.
+      mockWindowedResponses(
+        () =>
+          accountsPayload([
+            accountPayload('account-1', '99.99', [bridgeTransaction('new', 4)]),
+          ]),
+        () =>
+          accountsPayload([
+            accountPayload('account-1', '12.34', []),
+            accountPayload('account-2', '20.00', [
+              bridgeTransaction('older', 150),
+            ]),
+          ]),
+      );
+
+      const res = await post('/transactions').send({
+        accountId: ['account-1', 'account-2'],
+        startDate: [daysAgo(200), daysAgo(200)],
+      });
+
+      expect(res.body.data.errors).toBeUndefined();
+      expect(
+        res.body.data['account-1'].transactions.all.map(t => t.transactionId),
+      ).toEqual(['new']);
+      expect(
+        res.body.data['account-2'].transactions.all.map(t => t.transactionId),
+      ).toEqual(['older']);
+      expect(res.body.data['account-2'].startingBalance).toBe(2000);
+      expect(windows().length).toBe(3);
+    });
+
+    it('still reports an account no window returned', async () => {
+      mockWindowedResponses(() =>
+        accountsPayload([
+          accountPayload('account-1', '99.99', [bridgeTransaction('new', 4)]),
+        ]),
+      );
+
+      const res = await post('/transactions').send({
+        accountId: ['account-1', 'gone-account'],
+        startDate: [daysAgo(200), daysAgo(200)],
+      });
+
+      expect(res.body.data.errors['gone-account'][0].error_code).toBe(
+        'ACCOUNT_MISSING',
+      );
+      expect(
+        res.body.data['account-1'].transactions.all.map(t => t.transactionId),
+      ).toEqual(['new']);
+    });
+
+    it('reports a bridge that caps the range lower than 90 days by name', async () => {
+      mockWindowedResponses(() =>
+        jsonResponse(
+          402,
+          JSON.stringify({
+            errors: [
+              'Requested date range exceeds limit of 30 days and was capped.',
+              'Payment required.',
+            ],
+            accounts: [],
+          }),
+        ),
+      );
+
+      const res = await post('/transactions').send({
+        accountId: 'account-1',
+        startDate: RECENT_START,
+      });
+
+      // Actual asked for less than the documented limit, so this is the bridge's
+      // own cap: say so, and pass on what the bridge reported, instead of
+      // blaming a server that is answering just fine.
+      expect(res.body.data.error_code).toBe('DATE_RANGE_EXCEEDED');
+      expect(res.body.data.reason).toContain('limit of 30 days');
+      expect(res.body.data.reason).toContain('more recent starting date');
+      expect(logged()).toContain('HTTP 402');
+      // Refusing a range is not a transient failure, so it is not retried.
+      expect(global.fetch).toHaveBeenCalledTimes(1);
+    });
+
+    it('still reports a 402 that does not blame the range as SERVER_DOWN', async () => {
+      mockWindowedResponses(() =>
+        jsonResponse(
+          402,
+          JSON.stringify({ errors: ['Payment required.'], accounts: [] }),
+        ),
+      );
+
+      const res = await post('/transactions').send({
+        accountId: 'account-1',
+        startDate: RECENT_START,
+      });
+
+      expect(res.body.data.error_code).toBe('SERVER_DOWN');
+      expect(global.fetch).toHaveBeenCalledTimes(1);
     });
   });
 });

@@ -168,6 +168,34 @@ describe('simpleFinBatchSync', () => {
         }),
       );
     });
+
+    it('explains a bridge that refuses the requested date range', async () => {
+      await setupSimpleFinAccounts([
+        { id: 'acct1', name: 'Checking', accountId: 'ext-1' },
+      ]);
+
+      vi.mocked(bankSync.simpleFinBatchSync).mockResolvedValue([
+        {
+          accountId: 'acct1',
+          res: {
+            error_code: 'DATE_RANGE_EXCEEDED',
+            error_type: 'DATE_RANGE_EXCEEDED',
+          },
+        },
+      ]);
+
+      const result = await simpleFinBatchSyncHandler({ ids: [] });
+
+      expect(result[0].res.errors[0]).toEqual(
+        expect.objectContaining({
+          type: 'SyncError',
+          category: 'DATE_RANGE_EXCEEDED',
+          code: 'DATE_RANGE_EXCEEDED',
+          message:
+            'Failed syncing account Checking. The SimpleFIN bridge refused the date range requested for this sync, which is a limit of the bridge rather than a fault - try again with a more recent starting date.',
+        }),
+      );
+    });
   });
 });
 

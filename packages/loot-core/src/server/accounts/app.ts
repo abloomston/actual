@@ -1373,6 +1373,13 @@ function handleSyncError(
       };
     }
 
+    if (err.category === 'DATE_RANGE_EXCEEDED') {
+      return {
+        ...syncError,
+        message: `Failed syncing account ${acct.name}. The SimpleFIN bridge refused the date range requested for this sync, which is a limit of the bridge rather than a fault - try again with a more recent starting date.`,
+      };
+    }
+
     return syncError;
   }
 
