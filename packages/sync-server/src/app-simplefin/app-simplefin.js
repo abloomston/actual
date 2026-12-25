@@ -72,7 +72,7 @@ app.post(
     }
 
     try {
-      const accounts = await getAccounts(accessKey, null, null, null, true);
+      const accounts = await getAccounts(accessKey, null, null, true);
 
       res.send({
         status: 'ok',
@@ -118,7 +118,7 @@ app.post(
       results = await getTransactions(
         accessKey,
         Array.isArray(accountId) ? accountId : [accountId],
-        new Date(earliestStartDate),
+        earliestStartDate,
       );
     } catch (e) {
       if (isForbidden(e.message)) {
@@ -299,7 +299,9 @@ function invalidToken(res) {
  * Maps an upstream failure onto the error payload the app turns into a
  * user-facing message. A redirect loop gets its own error type and names the
  * host that is looping, so the difference between "the bridge is flapping" and
- * "the bridge is down" survives all the way to the account screen.
+ * "the bridge is down" survives all the way to the account screen. A bridge
+ * that refuses the date range says so in its own errors array; that is a limit
+ * the user can work around, so it is not reported as a dead server.
  */
 function upstreamFailure(e) {
   if (e instanceof TooManyRedirectsError) {
@@ -307,6 +309,14 @@ function upstreamFailure(e) {
       error_type: TOO_MANY_REDIRECTS,
       error_code: TOO_MANY_REDIRECTS,
       reason: `The SimpleFIN bridge at ${e.host} kept redirecting instead of answering. This is usually temporary - try syncing again in a few minutes, and check the bridge configuration if it keeps happening.`,
+    };
+  }
+
+  if (e instanceof SimpleFinUpstreamError && e.dateRange) {
+    return {
+      error_type: DATE_RANGE_EXCEEDED,
+      error_code: DATE_RANGE_EXCEEDED,
+      reason: `The SimpleFIN bridge refused the date range for this sync: ${e.dateRange} Actual asks for at most ${MAX_RANGE_DAYS} days per request, so this cap comes from the bridge - sync again with a more recent starting date, or raise the limit in the bridge configuration.`,
     };
   }
 
@@ -407,16 +417,247 @@ function isInvalidAccessKey(accessKey) {
   );
 }
 
+// The bridge documents the difference between start-date and end-date of an
+// /accounts request as "limited to 90 days at a time", and answers a longer
+// request with HTTP 402 and an empty account list - the whole sync round comes
+// back with nothing. The limit is applied to the timestamps the bridge actually
+// receives, so ranges are normalised before they are split.
+const MAX_RANGE_DAYS = 90;
+const SECONDS_PER_DAY = 24 * 60 * 60;
+const MAX_RANGE_SECONDS = MAX_RANGE_DAYS * SECONDS_PER_DAY;
+// The bridge expects about one request per day of updates (24 a day, with a
+// little leeway for initial setup), so paging a long history is capped: the
+// oldest part of it waits for a later sync instead of spending the quota.
+const MAX_RANGE_WINDOWS = 6;
+
 async function getTransactions(accessKey, accounts, startDate, endDate) {
   const now = new Date();
-  startDate = startDate || new Date(now.getFullYear(), now.getMonth(), 1);
-  endDate = endDate || new Date(now.getFullYear(), now.getMonth() + 1, 1);
-  console.log(`${getDate(startDate)} - ${getDate(endDate)}`);
-  return await getAccounts(accessKey, accounts, startDate, endDate);
+  startDate =
+    dayStart(startDate) || new Date(now.getFullYear(), now.getMonth(), 1);
+  endDate =
+    dayStart(endDate) || new Date(now.getFullYear(), now.getMonth() + 1, 1);
+  console.log(`${formatDay(startDate)} - ${formatDay(endDate)}`);
+
+  // The range is split in the units the bridge measures it in: start-date and
+  // end-date are the timestamps of the day boundaries, so a window this module
+  // calls 90 days is 90 days at the bridge too, and cannot drift over the limit
+  // with a timezone offset or a DST change.
+  const windows = requestWindows(
+    normalizeDate(startDate),
+    normalizeDate(endDate),
+    // Transactions dated today must always stay inside the request.
+    normalizeDate(
+      new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1),
+    ),
+  );
+
+  if (windows.length === 1) {
+    return await getAccounts(accessKey, accounts, windows[0]);
+  }
+
+  console.log(
+    `SimpleFIN range is longer than ${MAX_RANGE_DAYS} days, requesting it in ${windows.length} windows`,
+  );
+  return await getRangedAccounts(accessKey, accounts, windows);
+}
+
+/**
+ * Splits a requested range of bridge timestamps into windows the bridge will
+ * accept, newest first.
+ *
+ * @param {number} start start-date in bridge seconds, as the bridge sees it
+ * @param {number} end end-date in bridge seconds, as the bridge sees it
+ * @param {number} mustReach the earliest end the sync still needs, normally the
+ * start of tomorrow: pulling the end date before it would drop today's
+ * transactions, which is worse than an extra request
+ * @returns {{start: number, end: number}[]}
+ */
+function requestWindows(start, end, mustReach) {
+  if (end - start <= MAX_RANGE_SECONDS) {
+    return [{ start, end }];
+  }
+
+  // One request is better than several, and the padding past today (the range
+  // runs to the start of next month so nothing dated ahead is missed) is the
+  // cheapest part to give up: a future-dated transaction still arrives, on the
+  // sync whose window reaches its date.
+  const trimmedEnd = start + MAX_RANGE_SECONDS;
+  if (trimmedEnd >= mustReach) {
+    console.log(
+      `Capping the SimpleFIN request to ${MAX_RANGE_DAYS} days: ${describeWindow({ start, end: trimmedEnd })} instead of ${describeWindow({ start, end })}`,
+    );
+    return [{ start, end: trimmedEnd }];
+  }
+
+  // The lookback itself is longer than one request can carry - a custom
+  // starting date, or an account that has not synced in months - so page it.
+  const windows = [];
+  let windowEnd = end;
+
+  while (
+    windowEnd - start > MAX_RANGE_SECONDS &&
+    windows.length < MAX_RANGE_WINDOWS - 1
+  ) {
+    const windowStart = windowEnd - MAX_RANGE_SECONDS;
+    windows.push({ start: windowStart, end: windowEnd });
+    windowEnd = windowStart;
+  }
+
+  if (windowEnd - start > MAX_RANGE_SECONDS) {
+    const windowStart = windowEnd - MAX_RANGE_SECONDS;
+    console.log(
+      `SimpleFIN history before ${describeDay(windowStart)} needs more than ${MAX_RANGE_WINDOWS} requests and is left for a later sync`,
+    );
+    windows.push({ start: windowStart, end: windowEnd });
+  } else {
+    windows.push({ start, end: windowEnd });
+  }
+
+  return windows;
+}
+
+// Requests the windows together - the bridge is far slower than the timeout the
+// app waits for, so paging serially could turn a long history into a sync that
+// always times out - and stitches the answers back into a single response.
+async function getRangedAccounts(accessKey, accounts, windows) {
+  const settled = await Promise.allSettled(
+    windows.map(window => getAccounts(accessKey, accounts, window)),
+  );
+
+  // The newest window is the one carrying the transactions this sync exists to
+  // find; if it failed, the sync failed and says so like any other upstream
+  // failure. An older window that failed only leaves its part of the history
+  // for the next sync.
+  if (settled[0].status === 'rejected') {
+    throw settled[0].reason;
+  }
+
+  const responses = [];
+  for (let i = 0; i < settled.length; i++) {
+    const result = settled[i];
+    if (result.status === 'fulfilled') {
+      responses.push(result.value);
+    } else {
+      console.log(
+        `SimpleFIN window ${describeWindow(windows[i])} failed and is skipped: ${errorDetail(result.reason)}`,
+      );
+    }
+  }
+
+  return mergeAccountResponses(responses);
+}
+
+/**
+ * Combines windowed /accounts responses (newest first) into one, as if the
+ * bridge had answered the whole range at once: every transaction exactly once,
+ * the balance from the newest window that reported the account, and the union
+ * of the bridge's own error messages.
+ */
+function mergeAccountResponses(responses) {
+  if (responses.length === 1) {
+    return responses[0];
+  }
+
+  const mergedAccounts = new Map();
+  const merged = {
+    ...responses[0],
+    accounts: [],
+    sferrors: [],
+    // Per-account sync errors are collected from here on, against the merged
+    // accounts, so each window's own bookkeeping is dropped.
+    errors: {},
+    hasError: false,
+  };
+  // Transactions already taken from a newer window, per account.
+  const seenById = new Map();
+
+  for (const response of responses) {
+    for (const message of response.sferrors ?? []) {
+      if (!merged.sferrors.includes(message)) {
+        merged.sferrors.push(message);
+      }
+    }
+
+    for (const account of response.accounts ?? []) {
+      let mergedAccount = mergedAccounts.get(account.id);
+      if (!mergedAccount) {
+        mergedAccount = {
+          ...account,
+          transactions: [...(account.transactions ?? [])],
+        };
+        mergedAccounts.set(account.id, mergedAccount);
+        seenById.set(
+          account.id,
+          new Set((account.transactions ?? []).map(transactionKey)),
+        );
+        merged.accounts.push(mergedAccount);
+        continue;
+      }
+
+      const seen = seenById.get(account.id);
+      for (const trans of account.transactions ?? []) {
+        const key = transactionKey(trans);
+        if (!seen.has(key)) {
+          seen.add(key);
+          mergedAccount.transactions.push(trans);
+        }
+      }
+    }
+  }
+
+  return merged;
+}
+
+// A transaction is reported by every window whose range contains it, so the
+// merge needs an identity for it. Bridges always send an id, but a pending
+// transaction without one is matched on the fields that describe it instead of
+// being imported twice.
+function transactionKey(trans) {
+  if (trans?.id != null) {
+    return `id:${trans.id}`;
+  }
+  return [
+    trans?.posted,
+    trans?.transacted_at,
+    trans?.amount,
+    trans?.payee,
+    trans?.description,
+  ].join('|');
+}
+
+function describeWindow(window) {
+  return `${describeDay(window.start)} - ${describeDay(window.end)}`;
+}
+
+function describeDay(timestamp) {
+  return getDate(new Date(timestamp * 1000));
 }
 
 function getDate(date) {
   return date.toISOString().split('T')[0];
+}
+
+const DATE_STRING = /^\d{4}-\d{2}-\d{2}$/;
+
+// The app sends day-granular dates, and Date reads those as UTC midnight while
+// every default range in this module is built from local midnights. normalizeDate
+// is written for the local kind, so a date string has to be read the same way or
+// the request starts hours away from the day the app asked for.
+function dayStart(date) {
+  if (!(typeof date === 'string' && DATE_STRING.test(date))) {
+    return date;
+  }
+
+  const [year, month, day] = date.split('-').map(Number);
+  return new Date(year, month - 1, day);
+}
+
+// A date the app named, printed the way it named it: the UTC day of a local
+// midnight is the day before for a server east of Greenwich.
+function formatDay(date) {
+  const month = `${date.getMonth() + 1}`.padStart(2, '0');
+  const day = `${date.getDate()}`.padStart(2, '0');
+  return `${date.getFullYear()}-${month}-${day}`;
 }
 
 function normalizeDate(date) {
@@ -445,17 +686,27 @@ const RETRY_MAX_AFTER_MS = 15000;
 const BODY_SNIPPET_LIMIT = 200;
 const REQUEST_DESCRIPTION = 'accounts request';
 
+// The bridge's own wording for a range it will not serve ("Requested date range
+// exceeds limit of 90 days and was capped."), reported as its own error type
+// rather than as a generic server failure.
+const DATE_RANGE_ERROR = /date range/i;
+const DATE_RANGE_EXCEEDED = 'DATE_RANGE_EXCEEDED';
+
 // Raised instead of a JSON.parse SyntaxError when the bridge answers with
 // something Actual cannot use: a Cloudflare error page, an empty 200, a JSON
 // payload of the wrong shape, or a connection that never completed. `retryable`
 // decides whether withUpstreamRetry tries again.
 class SimpleFinUpstreamError extends Error {
-  constructor(message, { status, retryable, retryAfterMs = null }) {
+  constructor(
+    message,
+    { status, retryable, retryAfterMs = null, dateRange = false },
+  ) {
     super(message);
     this.name = 'SimpleFinUpstreamError';
     this.status = status;
     this.retryable = retryable;
     this.retryAfterMs = retryAfterMs;
+    this.dateRange = dateRange;
   }
 }
 
@@ -686,26 +937,45 @@ async function parseAccountsResponse(response) {
       // only retried when its status says the upstream is temporarily broken.
       retryable: response.ok || isRetryableStatus(response.status),
       retryAfterMs: parseRetryAfterMs(response),
+      // 402 whose own error list blames the date range is a business rule the
+      // app can explain, not a dead bridge.
+      dateRange: response.status === 402 ? dateRangeError(text) : null,
     },
   );
 }
 
-async function getAccounts(
-  accessKey,
-  accounts,
-  startDate,
-  endDate,
-  noTransactions = false,
-) {
+// Actual never asks for more than MAX_RANGE_DAYS at a time now, so a bridge
+// that still rejects the range has a cap of its own. Its error text is the only
+// place that shows up in the log, so read it rather than guessing from the status
+// alone, and pass it through to the user.
+function dateRangeError(text) {
+  let parsed;
+  try {
+    parsed = JSON.parse(text ?? '');
+  } catch {
+    return null;
+  }
+
+  if (!Array.isArray(parsed?.errors)) {
+    return null;
+  }
+
+  const error = parsed.errors.find(message =>
+    DATE_RANGE_ERROR.test(String(message)),
+  );
+  return error == null ? null : String(error);
+}
+
+async function getAccounts(accessKey, accounts, range, noTransactions = false) {
   const sfin = parseAccessKey(accessKey);
 
   const params = new URLSearchParams();
   if (!noTransactions) {
-    if (startDate) {
-      params.append('start-date', normalizeDate(startDate));
+    if (range?.start != null) {
+      params.append('start-date', range.start);
     }
-    if (endDate) {
-      params.append('end-date', normalizeDate(endDate));
+    if (range?.end != null) {
+      params.append('end-date', range.end);
     }
     params.append('pending', '1');
   } else {

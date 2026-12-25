@@ -34,6 +34,13 @@ const BRIDGE_ACCOUNTS = {
   errors: [],
 };
 
+// The bridge caps a request's date range at 90 days and the module pages
+// anything longer; this test is about the transport failure, so it asks for a
+// range that stays one request.
+const RECENT_START = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000)
+  .toISOString()
+  .split('T')[0];
+
 let mode = 'unreachable-524';
 let bridgeHits = 0;
 let bridge;
@@ -116,7 +123,7 @@ describe('app-simplefin against a real bridge', () => {
 
     const res = await post('/transactions').send({
       accountId: 'account-1',
-      startDate: '2026-07-01',
+      startDate: RECENT_START,
     });
 
     expect(bridgeHits).toBe(3);
